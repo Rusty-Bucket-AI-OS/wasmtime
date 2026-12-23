@@ -484,8 +484,15 @@ impl Module for JITModule {
 
         // work around borrow-checker to allow reuse of ctx below
         let res = ctx.compile(self.isa(), ctrl_plane)?;
-        let alignment = res.buffer.alignment as u64;
+        let alignment = res.buffer.min_alignment as u64;
         let compiled_code = ctx.compiled_code().unwrap();
+        if compiled_code.constants.is_some() {
+            return Err(ModuleError::Compilation(
+                cranelift_codegen::CodegenError::Unsupported(
+                    "cranelift-jit does not support the `separate_constant_pool` setting".into(),
+                ),
+            ));
+        }
 
         let align = alignment
             .max(self.isa.function_alignment().minimum as u64)

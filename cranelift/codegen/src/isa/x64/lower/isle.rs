@@ -33,7 +33,7 @@ type BoxCallInfo = Box<CallInfo<ExternalName>>;
 type BoxCallIndInfo = Box<CallInfo<RegMem>>;
 type BoxReturnCallInfo = Box<ReturnCallInfo<ExternalName>>;
 type BoxReturnCallIndInfo = Box<ReturnCallInfo<Reg>>;
-type VecArgPair = Vec<ArgPair>;
+type BoxedSliceArgPair = Box<[ArgPair]>;
 type BoxAtomic128RmwSeqArgs = Box<Atomic128RmwSeqArgs>;
 type BoxAtomic128XchgSeqArgs = Box<Atomic128XchgSeqArgs>;
 
@@ -490,6 +490,11 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
     #[inline]
     fn has_avx512vbmi(&mut self) -> bool {
         self.backend.x64_flags.has_avx512vbmi()
+    }
+
+    #[inline]
+    fn use_apx(&mut self) -> bool {
+        self.backend.x64_flags.has_apx()
     }
 
     #[inline]
@@ -1501,6 +1506,24 @@ impl Context for IsleContext<'_, '_, MInst, X64Backend> {
             .collect();
         self.lower_ctx
             .use_constant(VCodeConstantData::Generated(mask))
+    }
+
+    #[inline]
+    fn shuffle_lhs_only(&mut self, mask: &VecMask) -> Option<VecMask> {
+        if mask.iter().all(|&b| b < 16) {
+            Some(mask.clone())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn shuffle_rhs_only(&mut self, mask: &VecMask) -> Option<VecMask> {
+        if mask.iter().all(|&b| (16..32).contains(&b)) {
+            Some(mask.clone())
+        } else {
+            None
+        }
     }
 
     #[inline]

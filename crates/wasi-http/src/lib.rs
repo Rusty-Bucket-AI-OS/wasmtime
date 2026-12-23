@@ -64,15 +64,23 @@ fn get_content_length(headers: &http::HeaderMap) -> wasmtime::Result<Option<u64>
 
 /// Parse the specified string as an `http::uri::PathAndQuery`, if possible.
 ///
-/// https://datatracker.ietf.org/doc/html/rfc3986#section-3.3 says:
+/// As of `http` v1.4.1, `PathAndQuery::from_str` will return an error if given
+/// an empty string per https://github.com/hyperium/http/pull/826.  However,
+/// https://datatracker.ietf.org/doc/html/rfc3986#section-3.3 says an empty path
+/// is okay:
 ///
 /// > If a URI contains an authority component, then the path component must
 /// > either be empty or begin with a slash ("/") character.
 ///
-/// `PathAndQuery` doesn't check this: it accepts `http://example.com/`, `*`,
-/// and `x`. Those are rejected here, as they would otherwise end up verbatim in
-/// the request line of outgoing requests, and an absolute URI there addresses
-/// the request to a different host than the one it's sent to.
+/// ...and they are still allowed when using
+/// `http::uri::Builder::path_and_query` per
+/// https://github.com/hyperium/http/pull/853, so we use that here.
+///
+/// The same section of RFC 3986 also requires a non-empty path to begin with
+/// `/`, which `PathAndQuery` doesn't check: it accepts `http://example.com/`,
+/// `*`, and `x`. Those are rejected here, as they would otherwise end up
+/// verbatim in the request line of outgoing requests, and an absolute URI
+/// there addresses the request to a different host than the one it's sent to.
 #[cfg(any(feature = "p2", feature = "p3"))]
 fn parse_path_with_query(path_with_query: &str) -> Option<http::uri::PathAndQuery> {
     if !(path_with_query.is_empty()

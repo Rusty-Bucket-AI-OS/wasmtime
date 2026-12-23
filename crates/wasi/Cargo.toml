@@ -7,7 +7,6 @@ license = "Apache-2.0 WITH LLVM-exception"
 categories = ["wasm"]
 keywords = ["webassembly", "wasm"]
 repository = "https://github.com/bytecodealliance/wasmtime"
-readme = "README.md"
 edition.workspace = true
 rust-version.workspace = true
 include = ["src/**/*", "README.md", "LICENSE", "witx/*", "wit/**/*", "tests/*"]
@@ -24,9 +23,7 @@ wasmtime-wasi-io = { workspace = true, features = ["std"] }
 wiggle = { workspace = true, optional = true, features = ["wasmtime"] }
 tokio = { workspace = true,  features = ["time", "sync", "io-std", "io-util", "rt", "rt-multi-thread", "net"] }
 bytes = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true, features = ["std", "attributes"] }
-public-cap-primitives = { version = "4.0.3", package = 'cap-primitives' }
 bitflags = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
@@ -44,12 +41,16 @@ wasmtime-test-util = { workspace = true }
 env_logger = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["event", "fs", "net"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "time"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 rustix-linux-procfs = "0.1.1"
 
 [target.'cfg(windows)'.dependencies]
 rustix = { workspace = true, features = ["event", "net"] }
-winx = "0.36.0"
 
 [target.'cfg(windows)'.dependencies.windows-sys]
 workspace = true
@@ -60,6 +61,7 @@ features = [
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_Performance",
+  "Win32_System_SystemServices",
 ]
 
 [features]

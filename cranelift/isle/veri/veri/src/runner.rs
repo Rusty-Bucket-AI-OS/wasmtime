@@ -30,6 +30,10 @@ use crate::{
 
 const LOG_DIR: &str = ".veriisle";
 
+/// Cap on how many counterexamples `--print-counterexample` writes to the
+/// summary.
+const MAX_PRINTED_COUNTEREXAMPLES: usize = 25;
+
 #[derive(Debug, Clone, Copy)]
 pub enum SolverBackend {
     Z3,
@@ -226,7 +230,7 @@ impl SolverRule {
     /// Build a rule that selects the solver backend for expansions with an
     /// explicit `solver_<name>` tag.
     fn solver_tag(solver_backend: SolverBackend) -> Self {
-        let tag = format!("solver_{}", solver_backend);
+        let tag = format!("solver_{solver_backend}");
         Self {
             predicate: ExpansionPredicate::Tagged(tag),
             solver_backend,
@@ -426,6 +430,7 @@ pub struct FailureRecord {
     pub description: String,
     pub instantiation_index: usize,
     pub failure_path: PathBuf,
+    pub counterexample: Option<String>,
 }
 
 /// An expansion that could not be processed at all (for example, because a term
@@ -448,6 +453,7 @@ pub struct RunSummary {
     /// instantiation, so no query reached the solver. Only populated under
     /// `--debug`, and only reported when populated.
     pub no_instantiations: Option<usize>,
+    pub expansion_errors: usize,
     pub spec_conflicts: usize,
     pub applicable: usize,
     pub success: usize,
@@ -463,6 +469,7 @@ impl RunSummary {
         if let Some(no_instantiations) = self.no_instantiations {
             println!("No instantiations:   {no_instantiations}");
         }
+        println!("Expansion errors:    {}", self.expansion_errors);
         println!("Type instantiations: {}", self.total_instantiations);
         println!("Applicable:          {}", self.applicable);
         println!("Verification passed: {}", self.success);
@@ -529,6 +536,7 @@ pub struct Runner {
     log_dir: PathBuf,
     skip_solver: bool,
     results_to_log_dir: bool,
+    print_counterexample: bool,
     debug: bool,
 
     /// Shared cache of SMT query results (None = no caching).
@@ -553,6 +561,7 @@ impl Runner {
             log_dir: PathBuf::from(LOG_DIR),
             results_to_log_dir: false,
             skip_solver: false,
+            print_counterexample: false,
             debug: false,
             cache: None,
         })
@@ -635,6 +644,10 @@ impl Runner {
 
     pub fn set_results_to_log_dir(&mut self, enabled: bool) {
         self.results_to_log_dir = enabled;
+    }
+
+    pub fn set_print_counterexample(&mut self, enabled: bool) {
+        self.print_counterexample = enabled;
     }
 
     pub fn skip_solver(&mut self, skip: bool) {
@@ -758,7 +771,7 @@ impl Runner {
                 // expansion that has no spec) is recorded and reported rather
                 // than aborting the whole run, so that one un-verifiable
                 // expansion does not hide coverage of all the others.
-                let expansion_log_dir = self.log_dir.join("expansions").join(format!("{:05}", i));
+                let expansion_log_dir = self.log_dir.join("expansions").join(format!("{i:05}"));
                 match self.verify_expansion(expansion, i, expansion_log_dir.clone(), &failures) {
                     Ok(report) => Ok(Some(report)),
                     Err(err) => {
@@ -820,12 +833,35 @@ impl Runner {
                 "=== VERIFICATION FAILURES ({n}) ===",
                 n = verification_failures.len()
             );
+            let mut printed = 0;
             for failure in &verification_failures {
                 let line = format_line(failure);
                 eprintln!("FAILURE {line}");
                 if let Some(f) = summary.as_mut() {
                     let _ = writeln!(f, "{line}");
                 }
+
+                // With `--print-counterexample`, follow each failure with the
+                // model the solver found
+                let Some(counterexample) = &failure.counterexample else {
+                    continue;
+                };
+                if printed < MAX_PRINTED_COUNTEREXAMPLES {
+                    eprintln!(
+                        "#{id}\t{description}\tinstantiation={inst}",
+                        id = failure.expansion_id,
+                        description = failure.description,
+                        inst = failure.instantiation_index,
+                    );
+                    eprint!("{counterexample}");
+                    printed += 1;
+                }
+            }
+            if printed > 0 && verification_failures.len() > printed {
+                eprintln!(
+                    "... and {n} more counterexamples not printed; see the failure.out files.",
+                    n = verification_failures.len() - printed
+                );
             }
             log::warn!(
                 "verification failures: {n}",
@@ -946,6 +982,7 @@ impl Runner {
             total_expansions,
             in_scope,
             no_instantiations,
+            expansion_errors: errors.len(),
             spec_conflicts,
             ..Default::default()
         };
@@ -1198,6 +1235,9 @@ impl Runner {
                     Choice::TermInstantiation(term_id, sig) => {
                         format!("{term}{sig}", term = self.prog.term_name(*term_id))
                     }
+                    Choice::BitVectorWidth(x, width) => {
+                        format!("width(e{x}) = {width}", x = x.index())
+                    }
                 };
                 writeln!(output, "\t{choice}")?;
                 choices.push(choice);
@@ -1252,6 +1292,57 @@ impl Runner {
                         confict.reason.clone(),
                     ));
                 }
+                type_inference::Status::RhsTypeError(conflict) => {
+                    // The type assignment is only a problem if the left-hand
+                    // side can actually match under it: value constraints on
+                    // the left-hand side may rule it out. Type inference does
+                    // not see those, so the solver is needed to decide whether
+                    // they are satisfiable. Without it, we cannot tell, and
+                    // skip the assignment as before.
+                    let feasibility = if self.skip_solver {
+                        None
+                    } else {
+                        let log_dir = log_dir.join(format!("{i:03}_lhs"));
+                        Some(self.check_lhs_feasibility(
+                            &conditions,
+                            &solution.assignment,
+                            solver_backend,
+                            log_dir,
+                        ))
+                    };
+                    match feasibility {
+                        Some(Ok(Applicability::Inapplicable)) => {
+                            writeln!(output, "\t\tlhs infeasible, rhs type error ignored")?;
+                            report.failed_type_inference += 1;
+                            continue;
+                        }
+                        None => {
+                            log::debug!("Skipping solver: not checking rhs type error");
+                            report.failed_type_inference += 1;
+                            continue;
+                        }
+                        // Feasible, or feasibility could not be determined.
+                        Some(Ok(applicability)) => writeln!(
+                            output,
+                            "\t\tlhs applicability = {applicability}, rhs type error"
+                        )?,
+                        Some(Err(err)) => {
+                            log::debug!("lhs feasibility check failed: {err:#}");
+                        }
+                    }
+                    return Err(conditions.error_at_expr(
+                        &self.prog,
+                        conflict.x,
+                        format!(
+                            "right-hand side is ill-typed for a type assignment accepted by \
+                             the left-hand side [{choices}]: {reason} (e{x} = {expr})",
+                            choices = choices.join(", "),
+                            reason = conflict.reason,
+                            x = conflict.x.index(),
+                            expr = conditions.exprs[conflict.x.index()],
+                        ),
+                    ));
+                }
             }
 
             // Verify.
@@ -1261,7 +1352,7 @@ impl Runner {
                 continue;
             }
 
-            let solution_log_dir = log_dir.join(format!("{:03}", i));
+            let solution_log_dir = log_dir.join(format!("{i:03}"));
             let verify_report = self
                 .verify_expansion_type_instantiation(
                     &conditions,
@@ -1301,6 +1392,44 @@ impl Runner {
         Ok(self.default_solver_backend)
     }
 
+    fn smt_context(
+        &self,
+        solver_backend: SolverBackend,
+        log_dir: &std::path::Path,
+    ) -> Result<caching::Context> {
+        let binary = solver_backend.prog();
+        let args = solver_backend.args(self.timeout);
+        let replay_file = Self::open_log_file(log_dir.to_path_buf(), "solver.smt2")?;
+        let mut smt_builder = caching::ContextBuilder::new();
+
+        smt_builder
+            .solver(binary)
+            .solver_args(&args)
+            .replay_file(Some(replay_file));
+
+        if let Some(cache) = &self.cache {
+            smt_builder.cache(cache.clone());
+        }
+
+        Ok(smt_builder.build()?)
+    }
+
+    /// Whether the left-hand side of the expansion can match under the type
+    /// assignment, ignoring its right-hand side.
+    fn check_lhs_feasibility(
+        &self,
+        conditions: &Conditions,
+        assignment: &Assignment,
+        solver_backend: SolverBackend,
+        log_dir: std::path::PathBuf,
+    ) -> Result<Applicability> {
+        let smt = self.smt_context(solver_backend, &log_dir)?;
+        let mut solver = Solver::new(smt, &self.prog, conditions, assignment)?;
+
+        solver.set_dialect(solver_backend.dialect());
+        solver.check_lhs_feasibility()
+    }
+
     #[allow(clippy::too_many_arguments, reason = "verification code")]
     fn verify_expansion_type_instantiation(
         &self,
@@ -1317,22 +1446,7 @@ impl Runner {
     ) -> Result<VerifyReport> {
         let start = time::Instant::now();
 
-        // Build the SMT context through the caching layer: commands are
-        // recorded as they are issued, queries are answered from the cache
-        // when possible, and a solver subprocess is spawned — with the
-        // recorded state played into it — only on a cache miss.
-        let binary = solver_backend.prog();
-        let args = solver_backend.args(self.timeout);
-        let replay_file = Self::open_log_file(log_dir.clone(), "solver.smt2")?;
-        let mut smt_builder = caching::ContextBuilder::new();
-        smt_builder
-            .solver(binary)
-            .solver_args(&args)
-            .replay_file(Some(replay_file));
-        if let Some(cache) = &self.cache {
-            smt_builder.cache(cache.clone());
-        }
-        let smt = smt_builder.build()?;
+        let smt = self.smt_context(solver_backend, &log_dir)?;
 
         let mut solver = Solver::new(smt, &self.prog, conditions, assignment)?;
         solver.set_dialect(solver_backend.dialect());
@@ -1382,6 +1496,7 @@ impl Runner {
                     description: description.to_string(),
                     instantiation_index,
                     failure_path: unknown_path,
+                    counterexample: None,
                 });
 
                 return Ok(VerifyReport {
@@ -1394,13 +1509,38 @@ impl Runner {
         };
 
         // Verify.
+        let ill_typed = solver.ill_typed().to_vec();
+        for (x, reason) in &ill_typed {
+            writeln!(output, "\t\till-typed: e{x}: {reason}", x = x.index())?;
+        }
         let start = time::Instant::now();
-        let verification = solver.check_verification_condition()?;
+        let verification = if ill_typed.is_empty() {
+            solver.check_verification_condition()?
+        } else {
+            solver.check_assumptions_unreachable()?
+        };
         let verify_time = Some(start.elapsed());
 
         writeln!(output, "\t\tverification = {verification}")?;
         Ok(match verification {
             Verification::Failure(model) => {
+                let mut rendered = Vec::new();
+                conditions.write_model(&mut rendered, &model, assignment, &self.prog)?;
+                let rendered = String::from_utf8(rendered)?;
+
+                let mut notes = String::new();
+                for (x, reason) in &ill_typed {
+                    let position = conditions
+                        .pos
+                        .get(x)
+                        .map(|pos| pos.pretty_print_line(&self.prog.files))
+                        .unwrap_or_else(|| "?".to_string());
+                    notes.push_str(&format!(
+                        "ill-typed term reachable: {position}: e{x}: {reason}\n",
+                        x = x.index()
+                    ));
+                }
+
                 let failure_path = log_dir.join("failure.out");
                 let mut failure_file = Self::open_log_file(log_dir.clone(), "failure.out")?;
                 writeln!(
@@ -1409,8 +1549,8 @@ impl Runner {
                 )?;
                 writeln!(failure_file, "expansion:")?;
                 write_expansion(&mut failure_file, &self.prog, expansion)?;
-                writeln!(failure_file, "model:")?;
-                conditions.write_model(&mut failure_file, &model, &self.prog)?;
+                let counterexample = format!("{notes}model:\n{rendered}");
+                write!(failure_file, "{counterexample}")?;
 
                 writeln!(output, "\t\tfailure written to {}", failure_path.display())?;
                 log::warn!(
@@ -1424,6 +1564,7 @@ impl Runner {
                     description: description.to_string(),
                     instantiation_index,
                     failure_path,
+                    counterexample: self.print_counterexample.then_some(counterexample),
                 });
 
                 VerifyReport {

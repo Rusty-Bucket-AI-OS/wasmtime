@@ -47,7 +47,7 @@ pub use crate::ir::extfunc::{
     AbiParam, ArgumentExtension, ArgumentPurpose, ExtFuncData, Signature,
 };
 pub use crate::ir::extname::{ExternalName, UserExternalName, UserFuncName};
-pub use crate::ir::function::Function;
+pub use crate::ir::function::{Function, StackLimit};
 pub use crate::ir::globalvalue::GlobalValueData;
 pub use crate::ir::instructions::{
     BlockArg, BlockCall, InstructionData, Opcode, ValueList, ValueListPool, VariableArgs,
@@ -61,6 +61,7 @@ pub use crate::ir::memflags::{
     MemFlagsSet,
 };
 pub use crate::ir::progpoint::ProgramPoint;
+pub use crate::ir::sourceloc::MaybeRelSourceLoc;
 pub use crate::ir::sourceloc::RelSourceLoc;
 pub use crate::ir::sourceloc::SourceLoc;
 pub use crate::ir::stackslot::{

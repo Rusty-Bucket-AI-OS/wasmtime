@@ -40,6 +40,7 @@ pub(crate) mod code;
 pub(crate) mod code_memory;
 #[cfg(feature = "debug")]
 pub(crate) mod debug;
+pub(crate) mod epoch_state;
 pub(crate) mod exception;
 pub(crate) mod externals;
 #[cfg(feature = "async")]
@@ -54,6 +55,10 @@ pub(crate) mod module;
 #[cfg(feature = "debug-builtins")]
 pub(crate) mod native_debug;
 pub(crate) mod resources;
+#[cfg(feature = "rr")]
+pub mod rr;
+#[cfg(not(feature = "rr"))]
+pub(crate) mod rr;
 pub(crate) mod store;
 pub(crate) mod trampoline;
 pub(crate) mod trap;
@@ -105,20 +110,20 @@ pub use resources::*;
 #[cfg(all(feature = "async", feature = "call-hook"))]
 pub use store::CallHookHandler;
 pub use store::{
-    AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, UpdateDeadline,
+    AsContext, AsContextMut, CallHook, Store, StoreContext, StoreContextMut, StoreHookState,
+    UpdateDeadline,
 };
 pub use trap::*;
 pub use types::*;
 pub use v128::V128;
 pub use values::*;
-
 #[cfg(feature = "pooling-allocator")]
 pub use vm::{PoolConcurrencyLimitError, PoolingAllocatorMetrics};
 
 #[cfg(feature = "profiling")]
 mod profiling;
 #[cfg(feature = "profiling")]
-pub use profiling::GuestProfiler;
+pub use profiling::{GuestProfiler, GuestProfilerModules};
 
 #[cfg(feature = "async")]
 pub(crate) mod stack;

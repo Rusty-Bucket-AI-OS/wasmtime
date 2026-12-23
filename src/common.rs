@@ -2,6 +2,7 @@
 
 use clap::Parser;
 use std::net::TcpListener;
+use std::num::NonZeroUsize;
 use std::{fs::File, path::Path, time::Duration};
 use wasmtime::{
     Engine, Module, Precompiled, Result, Store, StoreLimits, StoreLimitsBuilder, bail,
@@ -101,9 +102,11 @@ pub struct RunCommon {
     /// Attach the built-in gdbstub debugger component, listening on
     /// the given TCP address. Accepts a port number (e.g. `1234`) or
     /// a full `address:port`. A bare port number will bind on
-    /// localhost only (`127.0.0.1`). A debugger (e.g. LLDB) can then
-    /// connect via `process connect --plugin=wasm
-    /// connect://<ADDR>:<PORT>`.
+    /// localhost only (`127.0.0.1`). A port number of `0` indicates
+    /// that any free port should be chosen; the port is printed on startup.
+    ///
+    /// A debugger (e.g. LLDB) can then connect via `process connect
+    /// --plugin=wasm connect://<ADDR>:<PORT>`.
     #[cfg(feature = "gdbstub")]
     #[arg(short = 'g', long = "gdbstub", value_name = "[ADDR:]PORT")]
     pub gdbstub: Option<String>,
@@ -285,6 +288,7 @@ impl RunCommon {
             None => {
                 let mut code = wasmtime::CodeBuilder::new(engine);
                 code.wasm_binary_or_text(bytes, Some(path))?;
+                crate::code_builder::configure_code_builder(&self.common, &mut code)?;
                 match code.hint() {
                     Some(wasmtime::CodeHint::Component) => {
                         #[cfg(feature = "component-model")]
@@ -311,16 +315,16 @@ impl RunCommon {
         })
     }
 
-    pub fn configure_wasip2(&self, builder: &mut WasiCtxBuilder) -> Result<()> {
-        // It's ok to block the current thread since we're the only thread in
-        // the program as the CLI. This helps improve the performance of some
-        // blocking operations in WASI, for example, by skipping the
-        // back-and-forth between sync and async.
-        //
-        // However, do not set this if a timeout is configured, as that would
-        // cause the timeout to be ignored if the guest does, for example,
-        // something like `sleep(FOREVER)`.
-        builder.allow_blocking_current_thread(self.common.wasm.timeout.is_none());
+    /// Configures `builder` from this command's WASI options.
+    ///
+    /// `allow_blocking_current_thread` is passed on to
+    /// [`WasiCtxBuilder::allow_blocking_current_thread`].
+    pub fn configure_wasip2(
+        &self,
+        builder: &mut WasiCtxBuilder,
+        allow_blocking_current_thread: bool,
+    ) -> Result<()> {
+        builder.allow_blocking_current_thread(allow_blocking_current_thread);
 
         if self.common.wasi.inherit_env == Some(true) {
             for (k, v) in std::env::vars_os() {
@@ -356,9 +360,6 @@ impl RunCommon {
             builder.initial_cwd(cwd);
         }
 
-        if self.common.wasi.listenfd == Some(true) {
-            bail!("components do not support --listenfd");
-        }
         for _ in self.compute_preopen_sockets()? {
             bail!("components do not support --tcplisten");
         }
@@ -372,6 +373,16 @@ impl RunCommon {
         if let Some(enable) = self.common.wasi.allow_ip_name_lookup {
             builder.allow_ip_name_lookup(enable);
         }
+        // The default of 64KiB for this value is a bit small for a CLI
+        // embedding which has more leeway with resources and just a single
+        // guest, so raise it by default if no configuration is otherwise
+        // applied.
+        builder.max_io_size(
+            self.common
+                .wasi
+                .max_io_size
+                .unwrap_or(NonZeroUsize::new(2 << 20).unwrap()),
+        );
         if let Some(enable) = self.common.wasi.tcp {
             builder.allow_tcp(enable);
         }
@@ -401,12 +412,28 @@ impl RunCommon {
                 .common
                 .wasi
                 .http_outgoing_body_buffer_chunks
-                .unwrap_or_else(|| wasmtime_wasi_http::p2::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS),
+                .map(|n| n.get())
+                .unwrap_or(wasmtime_wasi_http::p2::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS),
             p2_outgoing_body_chunk_size: self
                 .common
                 .wasi
                 .http_outgoing_body_chunk_size
-                .unwrap_or_else(|| wasmtime_wasi_http::p2::DEFAULT_OUTGOING_BODY_CHUNK_SIZE),
+                .map(|n| n.get())
+                .unwrap_or(wasmtime_wasi_http::p2::DEFAULT_OUTGOING_BODY_CHUNK_SIZE),
+            #[cfg(feature = "component-model-async")]
+            p3_outgoing_body_buffer_chunks: self
+                .common
+                .wasi
+                .http_outgoing_body_buffer_chunks
+                .map(|n| n.get())
+                .unwrap_or(wasmtime_wasi_http::p3::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS),
+            #[cfg(feature = "component-model-async")]
+            p3_outgoing_body_chunk_size: self
+                .common
+                .wasi
+                .http_outgoing_body_chunk_size
+                .map(|n| n.get())
+                .unwrap_or(wasmtime_wasi_http::p3::DEFAULT_OUTGOING_BODY_CHUNK_SIZE),
         }
     }
 
@@ -498,21 +525,10 @@ impl RunCommon {
                 table.set_max_capacity(max);
             }
         }
-        if let Some(fuel) = self.common.wasi.hostcall_fuel {
-            store.set_hostcall_fuel(fuel);
-        }
-        if let Some(max) = self.common.wasi.max_component_handles {
-            store.set_max_component_handles(max);
-        }
+        self.common.configure_store(store)?;
 
         *limits(store.data_mut()) = self.store_limits();
         store.limiter(move |t| limits(t));
-
-        // If fuel has been configured, we want to add the configured
-        // fuel amount to this store.
-        if let Some(fuel) = self.common.wasm.fuel {
-            store.set_fuel(fuel)?;
-        }
         Ok(())
     }
 }
@@ -572,6 +588,10 @@ impl Profile {
 pub struct HttpHooks {
     p2_outgoing_body_buffer_chunks: usize,
     p2_outgoing_body_chunk_size: usize,
+    #[cfg(feature = "component-model-async")]
+    p3_outgoing_body_buffer_chunks: usize,
+    #[cfg(feature = "component-model-async")]
+    p3_outgoing_body_chunk_size: usize,
 }
 
 #[cfg(feature = "wasi-http")]
@@ -581,6 +601,11 @@ impl Default for HttpHooks {
             p2_outgoing_body_buffer_chunks:
                 wasmtime_wasi_http::p2::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS,
             p2_outgoing_body_chunk_size: wasmtime_wasi_http::p2::DEFAULT_OUTGOING_BODY_CHUNK_SIZE,
+            #[cfg(feature = "component-model-async")]
+            p3_outgoing_body_buffer_chunks:
+                wasmtime_wasi_http::p3::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS,
+            #[cfg(feature = "component-model-async")]
+            p3_outgoing_body_chunk_size: wasmtime_wasi_http::p3::DEFAULT_OUTGOING_BODY_CHUNK_SIZE,
         }
     }
 }
@@ -593,5 +618,50 @@ impl wasmtime_wasi_http::WasiHttpHooks for HttpHooks {
 
     fn p2_outgoing_body_chunk_size(&mut self) -> usize {
         self.p2_outgoing_body_chunk_size
+    }
+
+    #[cfg(feature = "component-model-async")]
+    fn p3_outgoing_body_buffer_chunks(&mut self) -> usize {
+        self.p3_outgoing_body_buffer_chunks
+    }
+
+    #[cfg(feature = "component-model-async")]
+    fn p3_outgoing_body_chunk_size(&mut self) -> usize {
+        self.p3_outgoing_body_chunk_size
+    }
+}
+
+#[cfg(all(test, feature = "wasi-http", feature = "component-model-async"))]
+mod tests {
+    use super::RunCommon;
+    use clap::Parser as _;
+    use std::num::NonZeroUsize;
+    use wasmtime_wasi_http::WasiHttpHooks as _;
+
+    /// `-Shttp-outgoing-body-*` lands in `CommonWasiOptions`; from there it has
+    /// to reach both the p2 and the p3 hooks.
+    #[test]
+    fn p3_outgoing_body_options_reach_hooks() {
+        let mut cli = RunCommon::try_parse_from(["wasmtime"]).expect("failed to parse options");
+        cli.common.wasi.http_outgoing_body_buffer_chunks = NonZeroUsize::new(3);
+        cli.common.wasi.http_outgoing_body_chunk_size = NonZeroUsize::new(1024);
+
+        let mut hooks = cli.wasi_http_hooks();
+        assert_eq!(hooks.p2_outgoing_body_buffer_chunks(), 3);
+        assert_eq!(hooks.p3_outgoing_body_buffer_chunks(), 3);
+        assert_eq!(hooks.p2_outgoing_body_chunk_size(), 1024);
+        assert_eq!(hooks.p3_outgoing_body_chunk_size(), 1024);
+
+        // Without the options set, both sides keep their documented defaults.
+        let cli = RunCommon::try_parse_from(["wasmtime"]).expect("failed to parse options");
+        let mut hooks = cli.wasi_http_hooks();
+        assert_eq!(
+            hooks.p3_outgoing_body_buffer_chunks(),
+            wasmtime_wasi_http::p3::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS,
+        );
+        assert_eq!(
+            hooks.p3_outgoing_body_chunk_size(),
+            wasmtime_wasi_http::p3::DEFAULT_OUTGOING_BODY_CHUNK_SIZE,
+        );
     }
 }

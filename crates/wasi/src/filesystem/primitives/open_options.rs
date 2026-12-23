@@ -24,7 +24,6 @@ pub struct OpenOptions {
     pub(crate) create: bool,
     pub(crate) create_new: bool,
     pub(crate) dir_required: bool,
-    #[cfg(windows)]
     pub(crate) maybe_dir: bool,
     pub(crate) sync: bool,
     pub(crate) dsync: bool,
@@ -41,6 +40,7 @@ pub struct OpenOptions {
     pub(crate) rsync: bool,
     #[cfg(not(windows))]
     pub(crate) nonblock: bool,
+    #[cfg(not(windows))]
     pub(crate) readdir_required: bool,
     pub(crate) follow: FollowSymlinks,
 
@@ -52,7 +52,6 @@ impl OpenOptions {
     /// Creates a blank new set of options ready for configuration.
     ///
     /// This corresponds to [`std::fs::OpenOptions::new`].
-    #[allow(clippy::new_without_default)]
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -63,7 +62,6 @@ impl OpenOptions {
             create: false,
             create_new: false,
             dir_required: false,
-            #[cfg(windows)]
             maybe_dir: false,
             sync: false,
             dsync: false,
@@ -80,6 +78,7 @@ impl OpenOptions {
             rsync: false,
             #[cfg(not(windows))]
             nonblock: false,
+            #[cfg(not(windows))]
             readdir_required: false,
             follow: FollowSymlinks::Yes,
 
@@ -150,8 +149,21 @@ impl OpenOptions {
 
     /// Sets the option to request the ability to read directory entries.
     #[inline]
+    #[cfg(not(windows))]
     pub(crate) fn readdir_required(&mut self, readdir_required: bool) -> &mut Self {
         self.readdir_required = readdir_required;
+        self
+    }
+
+    /// Sets the option to allow the opened object to be a directory.
+    ///
+    /// On Windows, opening a directory requires `FILE_FLAG_BACKUP_SEMANTICS`
+    /// and directories are opened without `FILE_SHARE_DELETE` so they can't
+    /// be renamed or removed underneath sandboxed path lookups. On other
+    /// platforms this is the default and this option is a no-op.
+    #[inline]
+    pub(crate) fn maybe_dir(&mut self, maybe_dir: bool) -> &mut Self {
+        self.maybe_dir = maybe_dir;
         self
     }
 

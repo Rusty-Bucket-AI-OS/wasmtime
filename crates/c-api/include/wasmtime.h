@@ -229,11 +229,11 @@
 /**
  * \brief Wasmtime version string.
  */
-#define WASMTIME_VERSION "49.0.7"
+#define WASMTIME_VERSION "52.0.0"
 /**
  * \brief Wasmtime major version number.
  */
-#define WASMTIME_VERSION_MAJOR 49
+#define WASMTIME_VERSION_MAJOR 52
 /**
  * \brief Wasmtime minor version number.
  */
@@ -241,6 +241,6 @@
 /**
  * \brief Wasmtime patch version number.
  */
-#define WASMTIME_VERSION_PATCH 7
+#define WASMTIME_VERSION_PATCH 0
 
 #endif // WASMTIME_API_H

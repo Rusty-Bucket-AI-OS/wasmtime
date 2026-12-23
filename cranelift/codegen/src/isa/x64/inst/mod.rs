@@ -93,9 +93,11 @@ impl Inst {
             | Inst::MovFromPReg { .. }
             | Inst::MovToPReg { .. }
             | Inst::StackProbeLoop { .. }
+            | Inst::StackLimitJump { .. }
             | Inst::Args { .. }
             | Inst::Rets { .. }
             | Inst::StackSwitchBasic { .. }
+            | Inst::InterruptPoll { .. }
             | Inst::TrapIf { .. }
             | Inst::TrapIfAnd { .. }
             | Inst::TrapIfOr { .. }
@@ -569,6 +571,11 @@ impl PrettyPrint for Inst {
                 )
             }
 
+            Inst::StackLimitJump { limit, handler } => {
+                let limit = pretty_print_reg(*limit, 8);
+                format!("cmpq %rsp, {limit} ; ja {handler:?}")
+            }
+
             Inst::StackProbeLoop {
                 tmp,
                 frame_size,
@@ -668,6 +675,22 @@ impl PrettyPrint for Inst {
                 let out_payload0 = pretty_print_reg(*out_payload0.to_reg(), 8);
                 format!(
                     "{out_payload0} = stack_switch_basic {store_context_ptr}, {load_context_ptr}, {in_payload0}"
+                )
+            }
+
+            Inst::InterruptPoll {
+                dst,
+                load_ptr,
+                context,
+                trap_code,
+                next_load_ptr,
+            } => {
+                let dst = pretty_print_reg(*dst.to_reg(), 8);
+                let load_ptr = pretty_print_reg(**load_ptr, 8);
+                let context = pretty_print_reg(**context, 8);
+                let next_load_ptr = pretty_print_reg(*next_load_ptr.to_reg(), 8);
+                format!(
+                    "{next_load_ptr} = interrupt_poll load_ptr={load_ptr}, context={context}, scratch={dst} #trap={trap_code}"
                 )
             }
 
@@ -966,6 +989,11 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
         Inst::StackProbeLoop { tmp, .. } => {
             collector.reg_early_def(tmp);
         }
+        Inst::StackLimitJump { .. } => {
+            // Only generated in the prologue, after register allocation, using
+            // fixed scratch registers that aren't visible to regalloc.
+            unreachable!("only generated after register allocation")
+        }
 
         Inst::CallKnown { info } => {
             // Probestack is special and is only inserted after
@@ -1049,6 +1077,41 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                     .into(),
             );
             collector.reg_clobbers(clobbers);
+        }
+
+        Inst::InterruptPoll {
+            dst,
+            load_ptr,
+            context,
+            trap_code: _,
+            next_load_ptr,
+        } => {
+            // `load_ptr` is an input param. It is pinned to r11 so an update of
+            // `next_load_ptr` updates this as well. r11 is chosen because it is
+            // a caller-saved reg not used for arg-passing in Linux/x64.
+            collector.reg_fixed_use(load_ptr, regs::r11());
+            // Demand context (vmctx) go into RDI.
+            collector.reg_fixed_use(context, regs::rdi());
+            // Reserve r10 as scratch space.
+            //
+            // r10 is chosen because it is caller-saved and not used for
+            // arg passing in Linux/x64. It is used as "a static chain pointer
+            // in case of nested functions" according to SystemV, but Cranelift
+            // does not emit those. (Do take care if you are interacting with
+            // external ones.) It is also used to store the function stack limit
+            // in Cranelift, but the stack-limit check is confined to the
+            // function prologue and thus over by the time this instruction is
+            // used.
+            //
+            // Also def it so we can use it as the destination of the dead load
+            // rather than consuming another arbitrary reg.
+            collector.reg_fixed_def(dst, regs::r10());
+            // `next_load_ptr` is pinned so embedders know where to write to
+            // fill it. It takes on the value of `load_ptr` unless a signal
+            // handler invoked at the load overwrites it. We constrain
+            // `next_load_ptr` and `load_ptr` to the same register so this
+            // dataflow happens without a move.
+            collector.reg_fixed_def(next_load_ptr, regs::r11());
         }
 
         Inst::ReturnCallKnown { info } => {
@@ -1467,7 +1530,10 @@ impl MachInst for Inst {
 
     fn is_safepoint(&self) -> bool {
         match self {
-            Inst::CallKnown { .. } | Inst::CallUnknown { .. } => true,
+            Inst::CallKnown { .. }
+            | Inst::CallUnknown { .. }
+            | Inst::StackSwitchBasic { .. }
+            | Inst::InterruptPoll { .. } => true,
             _ => false,
         }
     }
@@ -1595,13 +1661,17 @@ impl asm::AvailableFeatures for &EmitInfo {
     fn avx512vnni(&self) -> bool {
         self.isa_flags.has_avx512vnni()
     }
+
+    fn apx(&self) -> bool {
+        self.isa_flags.has_apx()
+    }
 }
 
 impl MachInstEmit for Inst {
     type State = EmitState;
     type Info = EmitInfo;
 
-    fn emit(&self, sink: &mut MachBuffer<Inst>, info: &Self::Info, state: &mut Self::State) {
+    fn emit(&self, sink: &mut MachBuffers<Inst>, info: &Self::Info, state: &mut Self::State) {
         emit::emit(self, sink, info, state);
     }
 
@@ -1634,7 +1704,12 @@ impl MachInstLabelUse for LabelUse {
 
     fn max_neg_range(self) -> CodeOffset {
         match self {
-            LabelUse::JmpRel32 | LabelUse::PCRel32 => 0x8000_0000,
+            // `JmpRel32` subtracts 4 from the label distance when patching
+            // (the displacement is relative to the end of the 4-byte field),
+            // so the most negative distance that still fits in an `i32` is
+            // 4 bytes smaller than for `PCRel32`.
+            LabelUse::JmpRel32 => 0x8000_0000 - 4,
+            LabelUse::PCRel32 => 0x8000_0000,
         }
     }
 
@@ -1645,22 +1720,26 @@ impl MachInstLabelUse for LabelUse {
     }
 
     fn patch(self, buffer: &mut [u8], use_offset: CodeOffset, label_offset: CodeOffset) {
-        let pc_rel = (label_offset as i64) - (use_offset as i64);
-        debug_assert!(pc_rel <= self.max_pos_range() as i64);
-        debug_assert!(pc_rel >= -(self.max_neg_range() as i64));
-        let pc_rel = pc_rel as u32;
-        match self {
-            LabelUse::JmpRel32 => {
-                let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let value = pc_rel.wrapping_add(addend).wrapping_sub(4);
-                buffer.copy_from_slice(&value.to_le_bytes()[..]);
-            }
-            LabelUse::PCRel32 => {
-                let addend = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-                let value = pc_rel.wrapping_add(addend);
-                buffer.copy_from_slice(&value.to_le_bytes()[..]);
-            }
-        }
+        let pc_rel = i64::from(label_offset) - i64::from(use_offset);
+        debug_assert!(pc_rel <= i64::from(self.max_pos_range()));
+        debug_assert!(pc_rel >= -i64::from(self.max_neg_range()));
+        let addend = i64::from(i32::from_le_bytes([
+            buffer[0], buffer[1], buffer[2], buffer[3],
+        ]));
+        let value = match self {
+            LabelUse::JmpRel32 => pc_rel + addend - 4,
+            LabelUse::PCRel32 => pc_rel + addend,
+        };
+        // The range checks above only consider the label distance, not the
+        // addend already present in the buffer, so check that the final
+        // value actually fits rather than silently wrapping.
+        let value = i32::try_from(value).unwrap_or_else(|_| {
+            panic!(
+                "{self:?} displacement out of range: use_offset={use_offset:#x} \
+                 label_offset={label_offset:#x} addend={addend:#x}"
+            )
+        });
+        buffer.copy_from_slice(&value.to_le_bytes()[..]);
     }
 
     fn supports_veneer(self) -> bool {

@@ -1,23 +1,20 @@
 use crate::clocks::Datetime;
-use crate::filesystem::primitives::{DirOptions, FollowSymlinks, Metadata, OpenOptions};
+use crate::filesystem::primitives::{FollowSymlinks, Metadata, OpenOptions};
 use crate::runtime::{AbortOnDropJoinHandle, spawn_blocking};
+use crate::{NamedId, WasiCtxNamedView};
 use std::collections::hash_map;
+use std::io;
+use std::marker;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::SystemTime;
 use tracing::debug;
 use wasmtime::component::{HasData, Resource, ResourceTable};
 use wasmtime::error::Context as _;
 
-#[cfg(unix)]
-pub(crate) mod unix;
-#[cfg(unix)]
-pub(crate) use unix as sys;
-#[cfg(windows)]
-pub(crate) mod windows;
-#[cfg(windows)]
-pub(crate) use windows as sys;
-
 pub(crate) mod primitives;
+
+pub(crate) use primitives::{Advice, DescriptorFlags};
 
 /// A helper struct which implements [`HasData`] for the `wasi:filesystem` APIs.
 ///
@@ -63,10 +60,21 @@ impl HasData for WasiFilesystem {
     type Data<'a> = WasiFilesystemCtxView<'a>;
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WasiFilesystemCtx {
     pub(crate) allow_blocking_current_thread: bool,
     pub(crate) preopens: Vec<(Dir, String)>,
+    pub(crate) max_io_size: NonZeroUsize,
+}
+
+impl Default for WasiFilesystemCtx {
+    fn default() -> Self {
+        Self {
+            allow_blocking_current_thread: false,
+            preopens: Vec::new(),
+            max_io_size: crate::DEFAULT_MAX_IO_SIZE,
+        }
+    }
 }
 
 pub struct WasiFilesystemCtxView<'a> {
@@ -146,52 +154,6 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
-    /// Descriptor flags.
-    ///
-    /// Note: This was called `fdflags` in earlier versions of WASI.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub(crate) struct DescriptorFlags: usize {
-        /// Read mode: Data can be read.
-        const READ = 0b1;
-        /// Write mode: Data can be written to.
-        const WRITE = 0b10;
-        /// Request that writes be performed according to synchronized I/O file
-        /// integrity completion. The data stored in the file and the file's
-        /// metadata are synchronized. This is similar to `O_SYNC` in POSIX.
-        ///
-        /// The precise semantics of this operation have not yet been defined for
-        /// WASI. At this time, it should be interpreted as a request, and not a
-        /// requirement.
-        const FILE_INTEGRITY_SYNC = 0b100;
-        /// Request that writes be performed according to synchronized I/O data
-        /// integrity completion. Only the data stored in the file is
-        /// synchronized. This is similar to `O_DSYNC` in POSIX.
-        ///
-        /// The precise semantics of this operation have not yet been defined for
-        /// WASI. At this time, it should be interpreted as a request, and not a
-        /// requirement.
-        const DATA_INTEGRITY_SYNC = 0b1000;
-        /// Requests that reads be performed at the same level of integrity
-        /// requested for writes. This is similar to `O_RSYNC` in POSIX.
-        ///
-        /// The precise semantics of this operation have not yet been defined for
-        /// WASI. At this time, it should be interpreted as a request, and not a
-        /// requirement.
-        const REQUESTED_WRITE_SYNC = 0b10000;
-        /// Mutating directories mode: Directory contents may be mutated.
-        ///
-        /// When this flag is unset on a descriptor, operations using the
-        /// descriptor which would create, rename, delete, modify the data or
-        /// metadata of filesystem objects, or obtain another handle which
-        /// would permit any of those, shall fail with `error-code::read-only` if
-        /// they would otherwise succeed.
-        ///
-        /// This may only be set on directories.
-        const MUTATE_DIRECTORY = 0b100000;
-    }
-}
-
 /// Error codes returned by functions, similar to `errno` in POSIX.
 /// Not all of these error codes are returned by the functions provided by this
 /// API; some are used in higher-level library layers, and others are provided
@@ -261,10 +223,6 @@ pub(crate) enum DescriptorType {
     /// any of the other types specified.
     Unknown,
     /// The descriptor refers to a block device inode.
-    #[cfg_attr(
-        windows,
-        expect(dead_code, reason = "windows has no notion of block devices")
-    )]
     BlockDevice,
     /// The descriptor refers to a character device inode.
     CharacterDevice,
@@ -284,8 +242,12 @@ impl From<crate::filesystem::primitives::FileType> for DescriptorType {
             DescriptorType::SymbolicLink
         } else if ft.is_file() {
             DescriptorType::RegularFile
+        } else if ft.is_block_device() {
+            DescriptorType::BlockDevice
+        } else if ft.is_char_device() {
+            DescriptorType::CharacterDevice
         } else {
-            sys::descriptor_type(ft)
+            DescriptorType::Unknown
         }
     }
 }
@@ -319,12 +281,11 @@ pub(crate) struct DescriptorStat {
 }
 
 impl DescriptorStat {
-    /// Creates a `DescriptorStat` from a `Metadata` plus the hard link
-    /// count.
-    fn new(meta: &Metadata, link_count: u64) -> Self {
+    /// Creates a `DescriptorStat` from a `Metadata`.
+    fn from_metadata(meta: &Metadata) -> Self {
         Self {
             type_: meta.file_type().into(),
-            link_count,
+            link_count: meta.nlink(),
             size: meta.len(),
             data_access_timestamp: meta
                 .accessed()
@@ -351,14 +312,14 @@ pub(crate) struct MetadataHashValue {
 impl MetadataHashValue {
     /// Creates a hash value from a file's unique identity, e.g. a
     /// device/inode number pair.
-    fn new(identity: impl std::hash::Hash) -> Self {
+    fn from_metadata(meta: &Metadata) -> Self {
         // Without incurring any deps, std provides us with a 64 bit hash
         // function:
-        use std::hash::Hasher as _;
+        use std::hash::{Hash as _, Hasher as _};
         // Note that this means that the metadata hash (which becomes a preview1 ino) may
         // change when a different rustc release is used to build this host implementation:
         let mut hasher = hash_map::DefaultHasher::new();
-        identity.hash(&mut hasher);
+        meta.identity().hash(&mut hasher);
         let lower = hasher.finish();
         // MetadataHashValue has a pair of 64-bit members for representing a
         // single 128-bit number. However, we only have 64 bits of entropy. To
@@ -374,14 +335,9 @@ impl MetadataHashValue {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
-pub(crate) enum Advice {
-    Normal,
-    Sequential,
-    Random,
-    WillNeed,
-    DontNeed,
-    NoReuse,
+/// Returns whether `a` and `b` refer to the same underlying file.
+fn is_same_file(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    Ok(Metadata::from_file(a)?.identity() == Metadata::from_file(b)?.identity())
 }
 
 #[cfg(unix)]
@@ -539,7 +495,7 @@ impl Descriptor {
     pub(crate) async fn get_flags(&self) -> Result<DescriptorFlags, ErrorCode> {
         match self {
             Self::File(f) => {
-                let mut flags = f.run_blocking(|f| sys::get_flags(f)).await?;
+                let mut flags = f.run_blocking(|f| primitives::status_flags(f)).await?;
                 if f.open_mode.contains(OpenMode::READ) {
                     flags |= DescriptorFlags::READ;
                 }
@@ -549,7 +505,7 @@ impl Descriptor {
                 Ok(flags)
             }
             Self::Dir(d) => {
-                let mut flags = d.run_blocking(|d| sys::get_flags(d)).await?;
+                let mut flags = d.run_blocking(|d| primitives::status_flags(d)).await?;
                 if d.open_mode.contains(OpenMode::READ) {
                     flags |= DescriptorFlags::READ;
                 }
@@ -576,26 +532,25 @@ impl Descriptor {
         atim: Option<SystemTime>,
         mtim: Option<SystemTime>,
     ) -> Result<(), ErrorCode> {
-        let mut times = std::fs::FileTimes::new();
-        if let Some(atim) = atim {
-            times = times.set_accessed(atim);
-        }
-        if let Some(mtim) = mtim {
-            times = times.set_modified(mtim);
-        }
         match self {
             Self::File(f) => {
                 if f.perms.write_not_permitted() {
                     return Err(ErrorCode::NotPermitted);
                 }
-                f.run_blocking(move |f| f.set_times(times)).await?;
+                f.run_blocking(move |f| {
+                    crate::filesystem::primitives::set_times_on_fd(f, atim, mtim)
+                })
+                .await?;
                 Ok(())
             }
             Self::Dir(d) => {
                 if d.perms.write_not_permitted() {
                     return Err(ErrorCode::NotPermitted);
                 }
-                d.run_blocking(move |d| d.set_times(times)).await?;
+                d.run_blocking(move |d| {
+                    crate::filesystem::primitives::set_times_on_fd(d, atim, mtim)
+                })
+                .await?;
                 Ok(())
             }
         }
@@ -634,11 +589,17 @@ impl Descriptor {
         }
     }
 
-    pub(crate) async fn stat(&self) -> Result<DescriptorStat, ErrorCode> {
+    /// Returns the metadata of the file or directory this descriptor refers
+    /// to.
+    async fn metadata(&self) -> io::Result<Metadata> {
         match self {
-            Self::File(f) => Ok(f.run_blocking(|f| sys::stat(f)).await?),
-            Self::Dir(d) => Ok(d.run_blocking(|f| sys::stat(f)).await?),
+            Self::File(f) => f.run_blocking(|f| Metadata::from_file(f)).await,
+            Self::Dir(d) => d.run_blocking(|d| Metadata::from_file(d)).await,
         }
+    }
+
+    pub(crate) async fn stat(&self) -> Result<DescriptorStat, ErrorCode> {
+        Ok(DescriptorStat::from_metadata(&self.metadata().await?))
     }
 
     pub(crate) async fn is_same_object(&self, other: &Self) -> wasmtime::Result<bool> {
@@ -648,22 +609,13 @@ impl Descriptor {
             Self::Dir(d) => Arc::clone(&d.dir),
         };
         Ok(match self {
-            Self::File(f) => {
-                f.run_blocking(move |f| sys::is_same_file(f, &other))
-                    .await?
-            }
-            Self::Dir(d) => {
-                d.run_blocking(move |d| sys::is_same_file(d, &other))
-                    .await?
-            }
+            Self::File(f) => f.run_blocking(move |f| is_same_file(f, &other)).await?,
+            Self::Dir(d) => d.run_blocking(move |d| is_same_file(d, &other)).await?,
         })
     }
 
     pub(crate) async fn metadata_hash(&self) -> Result<MetadataHashValue, ErrorCode> {
-        match self {
-            Self::File(f) => Ok(f.run_blocking(|f| sys::metadata_hash(f)).await?),
-            Self::Dir(d) => Ok(d.run_blocking(|d| sys::metadata_hash(d)).await?),
-        }
+        Ok(MetadataHashValue::from_metadata(&self.metadata().await?))
     }
 }
 
@@ -761,7 +713,7 @@ impl File {
         len: u64,
         advice: Advice,
     ) -> Result<(), ErrorCode> {
-        self.run_blocking(move |f| sys::advise(f, offset, len, advice))
+        self.run_blocking(move |f| primitives::advise(f, offset, len, advice))
             .await?;
         Ok(())
     }
@@ -853,10 +805,8 @@ impl Dir {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| {
-            crate::filesystem::primitives::create_dir(d, path.as_ref(), &DirOptions::new())
-        })
-        .await?;
+        self.run_blocking(move |d| crate::filesystem::primitives::create_dir(d, path.as_ref()))
+            .await?;
         Ok(())
     }
 
@@ -870,10 +820,10 @@ impl Dir {
         } else {
             FollowSymlinks::No
         };
-        let ret = self
-            .run_blocking(move |d| sys::stat_at(d, path.as_ref(), follow))
+        let meta = self
+            .run_blocking(move |d| primitives::stat(d, path.as_ref(), follow))
             .await?;
-        Ok(ret)
+        Ok(DescriptorStat::from_metadata(&meta))
     }
 
     pub(crate) async fn set_times_at(
@@ -946,7 +896,7 @@ impl Dir {
         let mut open_mode = OpenMode::empty();
         // Construct the OpenOptions to give the OS:
         let mut opts = OpenOptions::new();
-        sys::maybe_dir(&mut opts);
+        opts.maybe_dir(true);
 
         if oflags.contains(OpenFlags::CREATE) {
             if oflags.contains(OpenFlags::EXCLUSIVE) {
@@ -1111,7 +1061,7 @@ impl Dir {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| sys::symlink(src_path.as_ref(), d, dest_path.as_ref()))
+        self.run_blocking(move |d| primitives::symlink(src_path.as_ref(), d, dest_path.as_ref()))
             .await?;
         Ok(())
     }
@@ -1120,7 +1070,7 @@ impl Dir {
         if self.perms.write_not_permitted() {
             return Err(ErrorCode::NotPermitted);
         }
-        self.run_blocking(move |d| sys::remove_file_or_symlink(d, path.as_ref()))
+        self.run_blocking(move |d| primitives::remove_file_or_symlink(d, path.as_ref()))
             .await?;
         Ok(())
     }
@@ -1136,10 +1086,10 @@ impl Dir {
         } else {
             FollowSymlinks::No
         };
-        let hash = self
-            .run_blocking(move |d| sys::metadata_hash_at(d, path.as_ref(), follow))
+        let meta = self
+            .run_blocking(move |d| primitives::stat(d, path.as_ref(), follow))
             .await?;
-        Ok(hash)
+        Ok(MetadataHashValue::from_metadata(&meta))
     }
 }
 
@@ -1158,4 +1108,163 @@ impl WasiFilesystemCtxView<'_> {
         }
         Ok(results)
     }
+}
+
+/// A helper struct which implements [`HasData`] for the `wasi:filesystem` APIs
+/// when used in combination with named imports.
+///
+/// This structure is similar in purpose to [`WasiFilesystem`] and is used
+/// when using the [`named_imports`] module for `wasi:filesystem`. This structure
+/// serves as the `D` type parameter for `add_to_linker` functions.
+///
+/// [`named_imports`]: crate::p3::bindings::named_imports::wasi::filesystem
+///
+/// # Meaning of the `T` parameter
+///
+/// Here the `T` must be something that implements [`WasiFilesystemNamedView`]. The
+/// corresponding `Data` for this type is [`WasiCtxNamedView`] which internally
+/// will contain `&mut T`.
+///
+/// Effectively you're going to implement [`WasiFilesystemNamedView`] for something in
+/// your embedding, and that's the `T` you'll fill in here.
+///
+/// # Examples
+///
+/// ```
+/// use wasmtime::component::{Linker, Component, ResourceTable};
+/// use wasmtime::{Engine, Result};
+/// use wasmtime_wasi::{NamedId, WasiCtxNamedView};
+/// use wasmtime_wasi::filesystem::*;
+/// use wasmtime_wasi::p2::bindings::named_imports;
+/// use std::collections::HashMap;
+///
+/// struct MyStoreState {
+///     table: ResourceTable,
+///     states: HashMap<NamedId, WasiFilesystemCtx>,
+/// }
+///
+/// fn main() -> Result<()> {
+///     let engine = Engine::default();
+///     let mut linker = Linker::new(&engine);
+///     let component = Component::new(&engine, "(component)")?;
+///     let mut name_map = HashMap::new();
+///
+///     named_imports::wasi::filesystem::preopens::add_to_linker::<MyStoreState, WasiFilesystemNamed<MyStoreState>>(
+///         &mut linker,
+///         &component,
+///         |name| {
+///             let len = name_map.len();
+///             Ok(NamedId(*name_map.entry(name.to_string()).or_insert(len)))
+///         },
+///         |state| WasiCtxNamedView(state),
+///     )?;
+///     Ok(())
+/// }
+///
+/// impl WasiFilesystemNamedView for MyStoreState {
+///     fn filesystem(&mut self, id: NamedId) -> WasiFilesystemCtxView<'_> {
+///         let ctx = self.states.get_mut(&id).expect("state for id");
+///         WasiFilesystemCtxView {
+///             table: &mut self.table,
+///             ctx,
+///         }
+///     }
+/// }
+/// ```
+pub struct WasiFilesystemNamed<T>(marker::PhantomData<fn() -> T>);
+
+impl<T> HasData for WasiFilesystemNamed<T>
+where
+    T: WasiFilesystemNamedView,
+{
+    type Data<'a> = WasiCtxNamedView<'a, T>;
+}
+
+/// A trait used to look up a specific `wasi:filesystem` context for a named
+/// import.
+///
+/// This trait is used in conjunction with the [`named_imports`] bindings
+/// generated for all WASI interfaces. The purpose of this trait is for
+/// embedders to define how a [`NamedId`] maps to a particular `wasi:filesystem`
+/// context, here returned as [`WasiFilesystemCtxView`]. Embedders are responsible
+/// for assigning meaning to [`NamedId`] values themselves. These IDs are
+/// assigned when [`add_named_to_linker`] is called, for example, as the
+/// `lookup` argument to that function.
+///
+/// When using [`add_named_to_linker`] it's sufficient to implement this trait
+/// for the `T` in `Store<T>`. You can also instead implement the
+/// [`WasiNamedView`] trait for `T` which implies an implementation of this
+/// trait.
+///
+/// When using `add_to_linker` in the generated `bindings::named_imports`
+/// module then values implementing this live within the `T` of `Store<T>`, and
+/// be temporarily referenced in [`WasiCtxNamedView`] where internally that'll
+/// hold `WasiCtxNamedView(&mut your_type)`.
+///
+/// [`named_imports`]: crate::p3::bindings::named_imports
+/// [`add_named_to_linker`]: crate::p3::filesystem::add_named_to_linker
+/// [`WasiNamedView`]: crate::WasiNamedView
+///
+/// # Examples
+///
+/// ```
+/// use wasmtime::component::{Linker, Component, ResourceTable};
+/// use wasmtime::{Engine, Result};
+/// use wasmtime_wasi::{NamedId, WasiCtxNamedView};
+/// use wasmtime_wasi::filesystem::*;
+/// use std::collections::HashMap;
+///
+/// struct MyStoreState {
+///     table: ResourceTable,
+///     states: HashMap<NamedId, WasiFilesystemCtx>,
+/// }
+///
+/// fn main() -> Result<()> {
+///     let engine = Engine::default();
+///     let mut linker = Linker::new(&engine);
+///     let component = Component::new(&engine, "(component)")?;
+///     let mut name_map = HashMap::new();
+///
+///     wasmtime_wasi::p3::filesystem::add_named_to_linker::<MyStoreState>(
+///         &mut linker,
+///         &component,
+///         |_, name| {
+///             let len = name_map.len();
+///             Ok(NamedId(*name_map.entry(name.to_string()).or_insert(len)))
+///         },
+///     )?;
+///     Ok(())
+/// }
+///
+/// impl WasiFilesystemNamedView for MyStoreState {
+///     fn filesystem(&mut self, id: NamedId) -> WasiFilesystemCtxView<'_> {
+///         let ctx = self.states.get_mut(&id).expect("state for id");
+///         WasiFilesystemCtxView {
+///             table: &mut self.table,
+///             ctx,
+///         }
+///     }
+/// }
+/// ```
+pub trait WasiFilesystemNamedView: Send + 'static {
+    /// Looks up the [`WasiFilesystemCtxView`] for the given [`NamedId`].
+    ///
+    /// This method will resolve the `id` specified to a specific filesystem
+    /// context that is available to be used. Note that this method is
+    /// specifically infallible meaning that a filesystem context must be returned
+    /// and this cannot generate a trap or panic or similar.
+    ///
+    /// Embedders are responsible for allocating [`NamedId`] and assigning
+    /// meaning to ids. When a `Linker` is populated embedders will have the
+    /// ability to generate a `NamedId` for all imports found, and then that
+    /// embedder-allocated id is then passed back here when the corresponding
+    /// imported function is invoked.
+    ///
+    /// It's strongly recommended, though not always required, that the
+    /// [`ResourceTable`] in the returned [`WasiFilesystemCtxView`] is the same
+    /// table that the default context, [`WasiFilesystemView::filesystem`],
+    /// uses. Resources created through a named import can be used through
+    /// interfaces bound to the default context (and vice versa), and with
+    /// separate tables those lookups fail or find another context's resources.
+    fn filesystem(&mut self, id: NamedId) -> WasiFilesystemCtxView<'_>;
 }

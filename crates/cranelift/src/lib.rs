@@ -15,13 +15,14 @@
 #![warn(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
 use cranelift_codegen::{
-    FinalizedMachReloc, FinalizedRelocTarget, MachTrap, binemit,
+    MachReloc, MachTrap, RelocTarget, binemit,
     cursor::FuncCursor,
     ir::{self, AbiParam, ArgumentPurpose, ExternalName, InstBuilder, Signature, TrapCode},
     isa::{CallConv, TargetIsa},
     settings,
 };
 use cranelift_entity::PrimaryMap;
+use cranelift_frontend::FunctionBuilder;
 
 use target_lexicon::Architecture;
 use wasmtime_environ::{
@@ -41,7 +42,6 @@ mod alias_region;
 mod bounds_checks;
 mod builder;
 mod compiler;
-mod component_sync_call;
 mod debug;
 mod func_environ;
 mod translate;
@@ -156,6 +156,26 @@ fn unbarriered_load_type_at_offset(
 ) -> ir::Value {
     let ir_ty = value_type(isa, ty);
     pos.ins().load(ir_ty, flags, base, offset)
+}
+
+/// Casts `val`, an `i64` if `is64` and an `i32` otherwise, to `pointer_type`.
+fn cast_to_pointer(
+    builder: &mut FunctionBuilder<'_>,
+    pointer_type: ir::Type,
+    val: ir::Value,
+    val_is_64: bool,
+) -> ir::Value {
+    debug_assert!(pointer_type == ir::types::I32 || pointer_type == ir::types::I64);
+    let pointer_is_64 = pointer_type == ir::types::I64;
+    if val_is_64 == pointer_is_64 {
+        val
+    } else if !val_is_64 {
+        assert!(pointer_is_64);
+        builder.ins().uextend(pointer_type, val)
+    } else {
+        assert!(!pointer_is_64);
+        builder.ins().ireduce(pointer_type, val)
+    }
 }
 
 /// Returns the corresponding cranelift type for the provided wasm type.
@@ -321,21 +341,21 @@ fn clif_trap_to_env_trap(trap: ir::TrapCode, tunables: &Tunables) -> Option<Comp
 /// Converts machine relocations to relocation information
 /// to perform.
 fn mach_reloc_to_reloc(
-    reloc: &FinalizedMachReloc,
+    reloc: &MachReloc,
     name_map: &PrimaryMap<ir::UserExternalNameRef, ir::UserExternalName>,
 ) -> Relocation {
-    let &FinalizedMachReloc {
+    let &MachReloc {
         offset,
         kind,
         ref target,
         addend,
     } = reloc;
     let reloc_target = match *target {
-        FinalizedRelocTarget::ExternalName(ExternalName::User(user_func_ref)) => {
+        RelocTarget::ExternalName(ExternalName::User(user_func_ref)) => {
             let name = &name_map[user_func_ref];
             FuncKey::from_raw_parts(name.namespace, name.index)
         }
-        FinalizedRelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
+        RelocTarget::ExternalName(ExternalName::LibCall(libcall)) => {
             // We should have avoided any code that needs this style of libcalls
             // in the Wasm-to-Cranelift translator.
             panic!("unexpected libcall {libcall:?}");

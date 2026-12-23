@@ -143,6 +143,7 @@ impl Context {
             result = isa.compile_function(
                 &self.func,
                 &self.domtree,
+                &self.loop_analysis,
                 &mut self.regalloc_ctx,
                 self.want_disasm,
                 ctrl_plane,
@@ -382,6 +383,7 @@ impl Context {
             &mut alias_analysis,
             ctrl_plane,
             &mut self.cfg,
+            fisa.flags.enable_licm(),
         );
         pass.run();
         log::debug!("egraph stats: {:?}", pass.stats);
@@ -390,6 +392,7 @@ impl Context {
         // Branch optimizations can invalidate these; recompute them.
         self.compute_cfg();
         self.compute_domtree();
+        self.compute_loop_analysis();
 
         self.verify_if(fisa)?;
 

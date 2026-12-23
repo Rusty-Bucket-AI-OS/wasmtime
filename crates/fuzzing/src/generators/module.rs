@@ -26,6 +26,8 @@ pub struct ModuleConfig {
     pub component_model_memory64: bool,
     pub component_model_fixed_length_lists: bool,
     pub component_model_implements: bool,
+    pub component_model_canonical_names: bool,
+    pub component_model_accessors: bool,
     pub legacy_exceptions: bool,
     pub shared_memory: bool,
     pub stack_switching: bool,
@@ -55,6 +57,7 @@ impl<'a> Arbitrary<'a> for ModuleConfig {
         let _ = config.tail_call_enabled;
         let _ = config.extended_const_enabled;
         let _ = config.gc_enabled;
+        let _ = config.compact_imports_enabled;
         let _ = config.exceptions_enabled;
         config.custom_page_sizes_enabled = u.arbitrary()?;
         config.wide_arithmetic_enabled = u.arbitrary()?;
@@ -88,6 +91,8 @@ impl<'a> Arbitrary<'a> for ModuleConfig {
             component_model_memory64: false,
             component_model_fixed_length_lists: false,
             component_model_implements: false,
+            component_model_canonical_names: false,
+            component_model_accessors: false,
             legacy_exceptions: false,
             shared_memory: false,
             stack_switching: false,
@@ -122,9 +127,11 @@ impl ModuleConfig {
         };
 
         let mut config = self.config.clone();
-        if default_fuel.is_some() {
-            config.limit_arrays_in_const_exprs = true;
-        }
+
+        // Currently large bulk ops aren't interrupted in the middle of the op
+        // and pulley takes a long time to emulate array initialization so
+        // unconditionally limit array lengths.
+        config.limit_arrays_in_const_exprs = true;
 
         let mut module = wasm_smith::Module::new(config.clone(), input)?;
 

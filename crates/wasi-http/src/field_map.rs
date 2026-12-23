@@ -1,10 +1,26 @@
-use crate::WasiHttpHooks;
+use crate::{ForbiddenHeaderFilter, WasiHttpHooks};
 use http::header::Entry;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 use wasmtime::Result;
+
+/// The maximum number of distinct field names allowed in a mutable
+/// [`FieldMap`], independent of the configured byte size limit.
+///
+/// `FieldMap` only mutates its [`http::HeaderMap`] with fallible methods, but
+/// the map is later handed off as the headers of a request or response to code
+/// such as `hyper`, which adds fields of its own (e.g. `transfer-encoding`,
+/// `content-length`, `connection`, `date`) with methods that panic if the map
+/// cannot grow. The internal implementation details of `http::HeaderMap` as
+/// of Nov 2026 make it possible for a map with as few as 6554 entries to
+/// refuse to grow. If or when internals of `http::HeaderMap` or `hyper`
+/// change, this limit might be raised or eliminated.
+///
+/// Limiting guests to 4096 names leaves plenty of headroom below that for
+/// fields added by the host and embedder after the guest is done.
+const MAX_FIELD_NAMES: usize = 4096;
 
 /// A wrapper around [`http::HeaderMap`] which implements `wasi:http` semantics.
 ///
@@ -16,7 +32,9 @@ use wasmtime::Result;
 /// * `FieldMap` is either immutable or mutable. Mutations on immutable values
 ///   are rejected with an error. Mutations on mutable values will never panic
 ///   unlike `HeaderMap` and additionally require a limit to be set on the size
-///   of the map.
+///   of the map. Mutable maps are also limited to 4096 distinct field names,
+///   regardless of the size limit, to leave room for fields the host adds
+///   later on.
 ///
 /// Overall the intention is that this is a slim wrapper around
 /// [`http::HeaderMap`] with slightly different ownership, panic, and error
@@ -53,7 +71,7 @@ impl FieldMap {
     pub fn new_immutable(hooks: &mut dyn WasiHttpHooks, mut map: HeaderMap) -> Self {
         // Strip out all forbidden headers from `map` to ensure they're never
         // able to enter into a WASI guest.
-        remove_forbidden(&mut map, |name| hooks.is_forbidden_header(name));
+        remove_forbidden(&mut map, &hooks.forbidden_header_filter());
 
         let size = Self::content_size(&map);
         Self {
@@ -77,7 +95,7 @@ impl FieldMap {
 
     /// Calculate the content size of a `HeaderMap`. This is a sum of the size
     /// of all of the keys and all of the values.
-    pub(crate) fn content_size(map: &HeaderMap) -> usize {
+    fn content_size(map: &HeaderMap) -> usize {
         let mut sum = 0;
         for key in map.keys() {
             sum += header_name_size(key);
@@ -102,11 +120,11 @@ impl FieldMap {
         values: Vec<Vec<u8>>,
     ) -> Result<(), FieldMapError> {
         let key = key.parse()?;
-        if hooks.is_forbidden_header(&key) {
+        if (hooks.forbidden_header_filter())(&key) {
             return Err(FieldMapError::Forbidden);
         }
         let (map, limit, size) = self.mutable()?;
-        let key_size = header_name_size(&key);
+
         // `Content-Length` may only have a single value, see `append`.
         if key == http::header::CONTENT_LENGTH && values.len() > 1 {
             return Err(FieldMapError::InvalidHeaderValue);
@@ -115,35 +133,44 @@ impl FieldMap {
             .into_iter()
             .map(|v| parse_header_value(&key, v))
             .collect::<Result<Vec<_>, _>>()?;
-        let values_size = values.iter().map(header_value_size).sum::<usize>();
+
+        let key_size = header_name_size(&key);
+        let prev_values_size: usize = map.get_all(&key).iter().map(header_value_size).sum();
+        let mut new_size = *size - prev_values_size;
+        new_size += values.iter().map(header_value_size).sum::<usize>();
+
         let mut values = values.into_iter();
-        let mut entry = match map.try_entry(key)? {
-            Entry::Vacant(e) => match values.next() {
-                Some(v) => {
-                    update_size(size, limit, *size + values_size + key_size)?;
-                    e.try_insert_entry(v)?
-                }
-                None => return Ok(()),
-            },
-            Entry::Occupied(mut e) => {
-                let prev_values_size = e.iter().map(header_value_size).sum::<usize>();
-                let _prev = match values.next() {
-                    Some(v) => {
-                        update_size(size, limit, *size - prev_values_size + values_size)?;
-                        e.insert(v);
-                    }
-                    None => {
-                        update_size(size, limit, *size - prev_values_size - key_size)?;
-                        e.remove();
-                        return Ok(());
-                    }
-                };
-                e
+        let Some(first) = values.next() else {
+            if map.remove(&key).is_some() {
+                *size = new_size - key_size;
             }
+            return Ok(());
         };
+        if !map.contains_key(&key) {
+            if map.keys_len() >= MAX_FIELD_NAMES {
+                return Err(FieldMapError::TooManyFields);
+            }
+            new_size += key_size;
+        }
+        if new_size > limit {
+            return Err(FieldMapError::TotalSizeTooBig);
+        }
+
+        // `try_entry` reserves a slot even for an existing key, therefore remove it first
+        map.remove(&key);
+        // `try_entry` reports MaxSizeReached as InvalidHeaderName
+        let Entry::Vacant(entry) = map
+            .try_entry(key)
+            .map_err(|_| FieldMapError::TooManyFields)?
+        else {
+            // `key` was just removed above
+            unreachable!();
+        };
+        let mut entry = entry.try_insert_entry(first)?;
         for value in values {
             entry.append(value);
         }
+        *size = new_size;
         Ok(())
     }
 
@@ -156,23 +183,22 @@ impl FieldMap {
         key: String,
     ) -> Result<Vec<HeaderValue>, FieldMapError> {
         let key = key.parse()?;
-        if hooks.is_forbidden_header(&key) {
+        if (hooks.forbidden_header_filter())(&key) {
             return Err(FieldMapError::Forbidden);
         }
         let (map, _limit, size) = self.mutable()?;
-        match map.try_entry(key)? {
-            Entry::Vacant { .. } => Ok(Vec::new()),
-            Entry::Occupied(e) => {
-                let (name, value_drain) = e.remove_entry_mult();
-                let mut removed = header_name_size(&name);
-                let values = value_drain.collect::<Vec<_>>();
-                for v in values.iter() {
-                    removed += header_value_size(v);
-                }
-                *size -= removed;
-                Ok(values)
-            }
+        // try_entry misreports a full map as InvalidHeaderName.
+        let values = map.get_all(&key).iter().cloned().collect::<Vec<_>>();
+        if values.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut removed = header_name_size(&key);
+        for v in values.iter() {
+            removed += header_value_size(v);
+        }
+        let _ = map.remove(&key);
+        *size -= removed;
+        Ok(values)
     }
 
     fn mutable(&mut self) -> Result<(&mut HeaderMap, usize, &mut usize), FieldMapError> {
@@ -193,7 +219,7 @@ impl FieldMap {
         value: Vec<u8>,
     ) -> Result<bool, FieldMapError> {
         let key = key.parse()?;
-        if hooks.is_forbidden_header(&key) {
+        if (hooks.forbidden_header_filter())(&key) {
             return Err(FieldMapError::Forbidden);
         }
         let value = parse_header_value(&key, value)?;
@@ -220,13 +246,18 @@ impl FieldMap {
         let key_size = header_name_size(&key);
         let val_size = header_value_size(&value);
         let new_size = if !map.contains_key(&key) {
+            if map.keys_len() >= MAX_FIELD_NAMES {
+                return Err(FieldMapError::TooManyFields);
+            }
             *size + key_size + val_size
         } else {
             *size + val_size
         };
-        update_size(size, limit, new_size)?;
+        if new_size > limit {
+            return Err(FieldMapError::TotalSizeTooBig);
+        }
         let already_present = map.try_append(key, value)?;
-        self.size = new_size;
+        *size = new_size;
         Ok(already_present)
     }
 
@@ -259,15 +290,6 @@ fn header_value_size(value: &HeaderValue) -> usize {
     value.len() + size_of::<HeaderValue>()
 }
 
-fn update_size(size: &mut usize, limit: usize, new: usize) -> Result<(), FieldMapError> {
-    if new > limit {
-        Err(FieldMapError::TotalSizeTooBig)
-    } else {
-        *size = new;
-        Ok(())
-    }
-}
-
 // Note that `DerefMut` is specifically omitted here to force all mutations
 // through the `FieldMap` wrapper.
 impl Deref for FieldMap {
@@ -291,8 +313,8 @@ pub enum FieldMapError {
     Immutable,
     /// The map has too many fields and is not allowed to add more.
     ///
-    /// Note that this is currently a limitation inherited from
-    /// [`http::HeaderMap`].
+    /// Mutable maps are limited to 4096 distinct field names, regardless of
+    /// the configured size limit.
     TooManyFields,
     /// The map's total size, of keys and values, is too large.
     TotalSizeTooBig,
@@ -363,6 +385,7 @@ mod tests {
     use super::{FieldMap, FieldMapError, parse_header_value};
     use crate::default_hooks;
     use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+    use http::{HeaderName, HeaderValue};
 
     #[test]
     fn test_immutable() {
@@ -449,6 +472,35 @@ mod tests {
     }
 
     #[test]
+    fn set_empty_over_limit() -> Result<(), FieldMapError> {
+        let mut map = FieldMap::new_mutable(usize::MAX);
+        let hooks = default_hooks();
+        map.set(hooks, "foo".to_owned(), vec![b"bar".to_vec()])?;
+        map.set_mutable(0);
+
+        map.set(hooks, "new".to_owned(), vec![])?;
+        map.set(hooks, "foo".to_owned(), vec![])?;
+        assert_eq!(map.size, 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn append_raw_too_many_fields_keeps_size() {
+        let mut map = FieldMap::new_mutable(usize::MAX);
+        let mut i = 0;
+        let err = loop {
+            let name = HeaderName::try_from(format!("foo{i}")).unwrap();
+            match map.append_raw(name, HeaderValue::from_static("bar")) {
+                Ok(_) => i += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, FieldMapError::TooManyFields);
+        assert_eq!(map.size, FieldMap::content_size(&map));
+    }
+
+    #[test]
     fn content_length_rejects_non_digits() {
         assert!(parse_header_value(&CONTENT_LENGTH, b"0".to_vec()).is_ok());
         assert!(parse_header_value(&CONTENT_LENGTH, b"1234".to_vec()).is_ok());
@@ -501,13 +553,75 @@ mod tests {
         assert_eq!(map.get_all(CONTENT_LENGTH).iter().count(), 1);
         assert_eq!(map.size, FieldMap::content_size(&map.map));
     }
+
+    #[test]
+    fn full_map_is_not_invalid_syntax() {
+        // try_entry reports MaxSizeReached as InvalidHeaderName (http map.rs:1149),
+        // so a full map must report valid names as too many fields instead.
+        let mut map = FieldMap::new_mutable(usize::MAX);
+        let mut i = 0;
+        let err = loop {
+            assert_eq!(map.size, FieldMap::content_size(&map.map));
+            match map.set(default_hooks(), format!("k{i}"), vec![b"v".to_vec()]) {
+                Ok(()) => i += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, FieldMapError::TooManyFields);
+        assert_eq!(map.size, FieldMap::content_size(&map.map));
+
+        assert_eq!(
+            map.set(
+                default_hooks(),
+                "new".to_owned(),
+                vec![b"a".to_vec(), b"b".to_vec()],
+            ),
+            Err(FieldMapError::TooManyFields)
+        );
+        assert!(!map.contains_key("new"));
+        assert_eq!(map.size, FieldMap::content_size(&map.map));
+
+        assert_eq!(
+            map.set(
+                default_hooks(),
+                "k0".to_owned(),
+                vec![b"foo".to_vec(), b"bar".to_vec()]
+            ),
+            Ok(())
+        );
+        assert_eq!(map.get("k0"), Some(&HeaderValue::from_static("foo")));
+        assert_eq!(
+            map.get_all("k0").iter().collect::<Vec<_>>(),
+            [
+                HeaderValue::from_static("foo"),
+                HeaderValue::from_static("bar")
+            ]
+        );
+        assert_eq!(map.size, FieldMap::content_size(&map.map));
+
+        assert_eq!(map.set(default_hooks(), "k0".to_owned(), vec![]), Ok(()));
+        assert!(!map.contains_key("k0"));
+        assert_eq!(map.size, FieldMap::content_size(&map.map));
+
+        assert_eq!(
+            map.set(default_hooks(), "k0".to_owned(), vec![b"v".to_vec()]),
+            Ok(())
+        );
+        assert_eq!(map.get("k0"), Some(&HeaderValue::from_static("v")));
+        assert_eq!(map.size, FieldMap::content_size(&map.map));
+
+        // Removing a field never needs new capacity.
+        assert_eq!(
+            map.remove_all(default_hooks(), "k0".to_owned())
+                .map(|v| v.len()),
+            Ok(1)
+        );
+        assert_eq!(map.size, FieldMap::content_size(&map.map));
+    }
 }
 
 /// Removes all fields from `map` whose name `is_forbidden`.
-pub(crate) fn remove_forbidden(
-    map: &mut HeaderMap,
-    mut is_forbidden: impl FnMut(&HeaderName) -> bool,
-) {
+pub(crate) fn remove_forbidden(map: &mut HeaderMap, is_forbidden: &ForbiddenHeaderFilter) {
     let forbidden_keys = Vec::from_iter(map.keys().filter(|name| is_forbidden(name)).cloned());
     for name in forbidden_keys {
         map.remove(&name);

@@ -35,6 +35,7 @@ For explanations of what each tier means see below.
 | WebAssembly Proposal | [`reference-types`]                        |
 | WebAssembly Proposal | [`simd`]                                   |
 | WebAssembly Proposal | [`component-model`]                        |
+| WebAssembly Proposal | [`component-model-async`]                  |
 | WebAssembly Proposal | [`relaxed-simd`]                           |
 | WebAssembly Proposal | [`multi-memory`]                           |
 | WebAssembly Proposal | [`tail-call`]                              |
@@ -77,7 +78,9 @@ For explanations of what each tier means see below.
 
 [^support]: Compiler support is further broken down [below](#compiler-support)
   into finer-grained target/wasm proposal combinations. Compilers are not
-  required to support the full matrix of all tier 1 targets/proposals.
+  required to support the full matrix of all tier 1 targets/proposals, and not
+  all wasm proposals which have support in a compiler are mature enough to be
+  enabled by default and therefore supported as tier 1.
 
 #### Tier 2
 
@@ -97,6 +100,7 @@ For explanations of what each tier means see below.
 [`multi-memory`]: https://github.com/WebAssembly/multi-memory/blob/master/proposals/multi-memory/Overview.md
 [`threads`]: https://github.com/WebAssembly/threads
 [`component-model`]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Explainer.md
+[`component-model-async`]: https://github.com/WebAssembly/component-model/blob/main/design/mvp/Concurrency.md
 [`relaxed-simd`]: https://github.com/WebAssembly/relaxed-simd/blob/main/proposals/relaxed-simd/Overview.md
 [`wide-arithmetic`]: https://github.com/WebAssembly/wide-arithmetic/blob/main/proposals/wide-arithmetic/Overview.md
 [`stack-switching`]: https://github.com/WebAssembly/stack-switching
@@ -203,8 +207,9 @@ refined in the below table in their support for various architectures and
 WebAssembly features. Tier 1 WebAssembly feature are required to be supported by
 at least one compiler on all Tier 1 targets, and similarly for Tier 2 features
 and so on.  Note that architecture here is independent of OS, meaning that
-support is uniform across Wasmtime's supported target for each tier. The legend
-here is:
+support is uniform across Wasmtime's supported target for each tier.  Not all
+wasm proposals which have support in a compiler are mature enough to be enabled
+by default and therefore supported as tier 1.  The legend here is:
 
 * ✅ - fully supported
 * 🚧 - work-in-progress
@@ -222,10 +227,11 @@ here is:
 | [`reference-types`]                     | ✅        | ❌[^a] |
 | [`simd`]                                | ✅        | ✅     |
 | [`component-model`]                     | ✅        | ✅     |
+| [`component-model-async`]               | ✅        | ✅     |
 | [`relaxed-simd`]                        | ✅        | ❌     |
 | [`multi-memory`]                        | ✅        | ✅     |
 | [`threads`]                             | ✅        | ✅     |
-| [`tail-call`]                           | ✅        | ❌     |
+| [`tail-call`]                           | ✅        | ✅     |
 | [`extended-const`]                      | ✅        | ✅     |
 | [`memory64`]                            | ✅        | ✅     |
 | [`function-references`]                 | ✅        | ❌     |
@@ -247,10 +253,11 @@ here is:
 | [`reference-types`]                     | ✅        | ❌[^a]    |
 | [`simd`]                                | ✅        | ✅        |
 | [`component-model`]                     | ✅        | ✅        |
+| [`component-model-async`]               | ✅        | ✅        |
 | [`relaxed-simd`]                        | ✅        | ❌        |
 | [`multi-memory`]                        | ✅        | ✅        |
 | [`threads`]                             | ✅        | ❌        |
-| [`tail-call`]                           | ✅        | ❌        |
+| [`tail-call`]                           | ✅        | ✅        |
 | [`extended-const`]                      | ✅        | ✅        |
 | [`memory64`]                            | ✅        | ✅        |
 | [`function-references`]                 | ✅        | ❌        |
@@ -272,6 +279,7 @@ here is:
 | [`reference-types`]                     | ✅        | ❌[^a] |
 | [`simd`]                                | ✅        | ❌     |
 | [`component-model`]                     | ✅        | ❌     |
+| [`component-model-async`]               | ✅        | ❌     |
 | [`relaxed-simd`]                        | ✅        | ❌     |
 | [`multi-memory`]                        | ✅        | ❌     |
 | [`threads`]                             | ✅        | ❌     |
@@ -295,9 +303,10 @@ here is:
 | [`multi-value`]                         | ✅        | ❌     |
 | [`bulk-memory`]                         | ✅        | ❌     |
 | [`reference-types`]                     | ✅        | ❌[^a] |
-| [`simd`]                                | ✅        | ❌     |
+| [`simd`]                                | ✅[^d]    | ❌     |
 | [`component-model`]                     | ✅        | ❌     |
-| [`relaxed-simd`]                        | ✅        | ❌     |
+| [`component-model-async`]               | ✅        | ❌     |
+| [`relaxed-simd`]                        | ✅[^d]    | ❌     |
 | [`multi-memory`]                        | ✅        | ❌     |
 | [`threads`]                             | ✅        | ❌     |
 | [`tail-call`]                           | ✅        | ❌     |
@@ -327,6 +336,7 @@ emitting Pulley bytecode.
 | [`reference-types`]                     | ✅        | ❌[^a] |
 | [`simd`]                                | ✅        | ❌     |
 | [`component-model`]                     | ✅        | ❌     |
+| [`component-model-async`]               | ✅        | ❌     |
 | [`relaxed-simd`]                        | ✅        | ❌     |
 | [`multi-memory`]                        | ✅        | ❌     |
 | [`threads`]                             | ❌[^b]    | ❌     |
@@ -348,6 +358,9 @@ emitting Pulley bytecode.
 [^b]: Pulley does not support the [`threads`] proposal because there is no known
   safe way to implement this with Rust's memory model.
 [^c]: Winch's support for aarch64 is complete for Core Wasm.
+[^d]: On riscv64 requires the V extension (the `has_v` Cranelift setting). The
+  proposals are enabled by default, so without it they must be disabled
+  explicitly or creating an engine fails.
 
 ## Tier Details
 

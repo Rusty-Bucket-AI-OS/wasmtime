@@ -144,7 +144,7 @@ impl Drop for TrapHandler {
                     "failed to remove exception handler: {}",
                     io::Error::last_os_error()
                 );
-                libc::abort();
+                std::process::abort();
             }
             let rc = RemoveVectoredContinueHandler(self.continue_handler);
             if rc == 0 {
@@ -152,7 +152,7 @@ impl Drop for TrapHandler {
                     "failed to remove continue handler: {}",
                     io::Error::last_os_error()
                 );
-                libc::abort();
+                std::process::abort();
             }
         }
     }
@@ -211,12 +211,14 @@ unsafe extern "system" fn exception_handler(exception_info: *mut EXCEPTION_POINT
                 let regs = TrapRegisters {
                     pc: context.Rip as usize,
                     fp: context.Rbp as usize,
+                    lr: None,
                 };
             }
             target_arch = "aarch64" => {
                 let regs = TrapRegisters {
                     pc: context.Pc as usize,
                     fp: unsafe { context.Anonymous.Anonymous.Fp as usize },
+                    lr: None,
                 };
             }
             _ => {
@@ -271,6 +273,10 @@ unsafe extern "system" fn exception_handler(exception_info: *mut EXCEPTION_POINT
 ///
 /// Invoked by Windows' vectored exception system; should not be called by
 /// anyone else.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "too fiddly to handle and wouldn't help much anyway"
+)]
 unsafe extern "system" fn continue_handler(exception_info: *mut EXCEPTION_POINTERS) -> i32 {
     let context = unsafe { &(*(*exception_info).ContextRecord) };
     let last_exception_pc = LAST_EXCEPTION_PC.with(|s| s.replace(0));

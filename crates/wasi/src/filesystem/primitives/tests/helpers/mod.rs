@@ -38,9 +38,9 @@ pub fn open(d: &File, path: impl AsRef<Path>) -> io::Result<File> {
     p::open(d, path.as_ref(), p::OpenOptions::new().read(true))
 }
 
-/// `Dir::create_dir`, with the default `DirOptions`.
+/// `Dir::create_dir`.
 pub fn create_dir(d: &File, path: impl AsRef<Path>) -> io::Result<()> {
-    p::create_dir(d, path.as_ref(), &p::DirOptions::new())
+    p::create_dir(d, path.as_ref())
 }
 
 /// `Dir::create_dir_all`, in terms of the single-level `create_dir`.
@@ -48,7 +48,7 @@ pub fn create_dir_all(d: &File, path: impl AsRef<Path>) -> io::Result<()> {
     let mut acc = PathBuf::new();
     for component in path.as_ref().components() {
         acc.push(component);
-        match p::create_dir(d, &acc, &p::DirOptions::new()) {
+        match p::create_dir(d, &acc) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -74,11 +74,6 @@ pub fn open_dir_nofollow(d: &File, path: impl AsRef<Path>) -> io::Result<File> {
         path.as_ref(),
         p::dir_options().follow(p::FollowSymlinks::No),
     )
-}
-
-/// `Dir::read_dir`: open the subdirectory, then read its entries.
-pub fn read_dir(d: &File, path: impl AsRef<Path>) -> io::Result<super::super::read_dir::ReadDir> {
-    p::read_base_dir(&p::open_dir(d, path.as_ref())?)
 }
 
 pub fn exists(d: &File, path: impl AsRef<Path>) -> bool {
@@ -117,36 +112,6 @@ pub fn read_to_string(d: &File, path: impl AsRef<Path>) -> io::Result<String> {
     Ok(s)
 }
 
-#[cfg(not(windows))]
 pub fn symlink(d: &File, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
     p::symlink(src.as_ref(), d, dst.as_ref())
-}
-
-#[cfg(windows)]
-pub fn symlink(d: &File, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
-    if is_dir(d, src.as_ref()) {
-        p::symlink_dir(src.as_ref(), d, dst.as_ref())
-    } else {
-        p::symlink_file(src.as_ref(), d, dst.as_ref())
-    }
-}
-
-#[cfg(not(windows))]
-pub fn symlink_file(d: &File, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
-    p::symlink(src.as_ref(), d, dst.as_ref())
-}
-
-#[cfg(windows)]
-pub fn symlink_file(d: &File, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
-    p::symlink_file(src.as_ref(), d, dst.as_ref())
-}
-
-#[cfg(not(windows))]
-pub fn symlink_dir(d: &File, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
-    p::symlink(src.as_ref(), d, dst.as_ref())
-}
-
-#[cfg(windows)]
-pub fn symlink_dir(d: &File, src: impl AsRef<Path>, dst: impl AsRef<Path>) -> io::Result<()> {
-    p::symlink_dir(src.as_ref(), d, dst.as_ref())
 }

@@ -39,7 +39,7 @@ pub unsafe fn commit_pages(addr: *mut u8, len: usize) -> io::Result<()> {
     unsafe { expose_existing_mapping(addr, len) }
 }
 
-#[allow(non_camel_case_types)] // matching C conventions
+#[expect(non_camel_case_types, reason = "matching C conventions")]
 #[cfg(feature = "pooling-allocator")]
 pub struct iovec {
     pub iov_base: *mut u8,
@@ -78,6 +78,15 @@ impl MemoryImageSource {
 
     pub fn from_data(_data: &[u8]) -> io::Result<Option<MemoryImageSource>> {
         Ok(None)
+    }
+
+    pub unsafe fn map_at(
+        &self,
+        _base: *mut u8,
+        _source_offset: u64,
+        _len: usize,
+    ) -> io::Result<()> {
+        match *self {}
     }
 
     pub unsafe fn remap_as_zeros_at(&self, _base: *mut u8, _len: usize) -> io::Result<()> {

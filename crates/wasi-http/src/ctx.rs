@@ -6,8 +6,10 @@ use crate::{DEFAULT_FORBIDDEN_HEADERS, Error, RequestOptions, Result};
 use bytes::Bytes;
 use http::{HeaderName, uri::Scheme};
 use http_body_util::combinators::UnsyncBoxBody;
-use std::sync::Arc;
+use std::marker;
+use std::sync::{Arc, LazyLock};
 use wasmtime::component::{HasData, ResourceTable};
+use wasmtime_wasi::{NamedId, WasiCtxNamedView};
 
 /// A helper struct which implements [`HasData`] for the `wasi:http` APIs.
 ///
@@ -141,6 +143,9 @@ impl WasiHttpCtx {
     /// be larger than the literal representation of headers on the wire to
     /// account for in-memory Rust-side data structures representing the header
     /// names/values/etc.
+    ///
+    /// Independently of this limit, fields resources are limited to 4096
+    /// distinct field names.
     pub fn set_field_size_limit(&mut self, limit: usize) {
         self.field_size_limit = limit;
     }
@@ -202,24 +207,28 @@ pub type ForbiddenHeaderFilter = Arc<dyn Fn(&HeaderName) -> bool + Send + Sync>;
 /// struct MyHooks;
 ///
 /// impl WasiHttpHooks for MyHooks {
-///     fn is_forbidden_header(&mut self, name: &http::HeaderName) -> bool {
-///         *name == http::header::AUTHORIZATION ||
-///             wasmtime_wasi_http::DEFAULT_FORBIDDEN_HEADERS.contains(name)
+///     fn forbidden_header_filter(&mut self) -> wasmtime_wasi_http::ForbiddenHeaderFilter {
+///         std::sync::Arc::new(|name| {
+///             *name == http::header::AUTHORIZATION ||
+///                 wasmtime_wasi_http::DEFAULT_FORBIDDEN_HEADERS.contains(name)
+///         })
 ///     }
 /// }
 /// ```
 pub trait WasiHttpHooks: Send {
-    /// Whether a given header should be considered forbidden and not allowed.
-    fn is_forbidden_header(&mut self, name: &HeaderName) -> bool {
-        (self.forbidden_header_filter())(name)
-    }
-
-    /// `Self::is_forbidden_header`, but as an Arc closure. This method exists
-    /// as an alternative to is_forbidden_header in order to patch
-    /// GHSA-jxcf-8qw5-5c33, backported to an existing release as a non-breaking
-    /// change
+    /// Returns a predicate deciding whether a given header should be
+    /// considered forbidden and not allowed.
+    ///
+    /// The predicate applies to header and trailer fields crossing the guest
+    /// boundary in either direction. It may be retained and invoked after the
+    /// store has been dropped, e.g. for trailers of a host body forwarded by a
+    /// guest, so it is obtained as a value rather than called on `self`.
+    ///
+    /// The default forbids [`DEFAULT_FORBIDDEN_HEADERS`].
     fn forbidden_header_filter(&mut self) -> ForbiddenHeaderFilter {
-        Arc::new(|name| DEFAULT_FORBIDDEN_HEADERS.contains(name))
+        static DEFAULT: LazyLock<ForbiddenHeaderFilter> =
+            LazyLock::new(|| Arc::new(|name| DEFAULT_FORBIDDEN_HEADERS.contains(name)));
+        DEFAULT.clone()
     }
 
     /// Whether a given scheme should be considered supported.
@@ -338,17 +347,58 @@ pub trait WasiHttpHooks: Send {
     }
 
     /// Optional hook to configure the error code for connect I/O errors.
+    ///
+    /// The default distinguishes refused, unreachable, timed out, and terminated
+    /// connections. Unrecognized errors become `connection-refused`.
     #[cfg(feature = "p2")]
     fn p2_error_from_connect(&mut self, err: &std::io::Error) -> p2::ErrorCode {
         tracing::warn!("connect error: {err:?}");
-        p2::ErrorCode::ConnectionRefused
+        use std::io::ErrorKind;
+        match err.kind() {
+            ErrorKind::ConnectionRefused => p2::ErrorCode::ConnectionRefused,
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
+                p2::ErrorCode::DestinationUnavailable
+            }
+            ErrorKind::TimedOut => p2::ErrorCode::ConnectionTimeout,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                p2::ErrorCode::ConnectionTerminated
+            }
+            _ if is_address_family_unsupported(err) => p2::ErrorCode::DestinationUnavailable,
+            _ => p2::ErrorCode::ConnectionRefused,
+        }
     }
 
     /// Optional hook to configure the error code for TLS I/O errors.
+    ///
+    /// The default distinguishes terminated connections and, with the
+    /// `default-send-request` feature, rustls certificate errors and received
+    /// alerts. Other errors become `TLS-protocol-error`.
     #[cfg(feature = "p2")]
     fn p2_error_from_tls(&mut self, err: &std::io::Error) -> p2::ErrorCode {
         tracing::warn!("tls error: {err:?}");
-        p2::ErrorCode::TlsProtocolError
+        #[cfg(feature = "default-send-request")]
+        if let Some(err) = err
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<rustls::Error>())
+        {
+            return match err {
+                rustls::Error::InvalidCertificate(_) => p2::ErrorCode::TlsCertificateError,
+                rustls::Error::AlertReceived(alert) => {
+                    p2::ErrorCode::TlsAlertReceived(p2::TlsAlertReceivedPayload {
+                        alert_id: Some(u8::from(*alert)),
+                        alert_message: None,
+                    })
+                }
+                _ => p2::ErrorCode::TlsProtocolError,
+            };
+        }
+        match err.kind() {
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => p2::ErrorCode::ConnectionTerminated,
+            _ => p2::ErrorCode::TlsProtocolError,
+        }
     }
 
     /// Optional hook to configure the error code for DNS errors.
@@ -359,6 +409,14 @@ pub trait WasiHttpHooks: Send {
             rcode: Some("invalid dns name".to_string()),
             info_code: None,
         })
+    }
+
+    /// Number of distinct write calls to the outgoing body's output-stream
+    /// that the implementation will buffer.
+    /// Default: 1.
+    #[cfg(feature = "p3")]
+    fn p3_outgoing_body_buffer_chunks(&mut self) -> usize {
+        crate::p3::DEFAULT_OUTGOING_BODY_BUFFER_CHUNKS
     }
 
     /// Maximum number of bytes the implementation will copy out of the guest in
@@ -376,17 +434,58 @@ pub trait WasiHttpHooks: Send {
     }
 
     /// Optional hook to configure the error code for connect I/O errors.
+    ///
+    /// The default distinguishes refused, unreachable, timed out, and terminated
+    /// connections. Unrecognized errors become `connection-refused`.
     #[cfg(feature = "p3")]
     fn p3_error_from_connect(&mut self, err: &std::io::Error) -> p3::ErrorCode {
         tracing::warn!("connect error: {err:?}");
-        p3::ErrorCode::ConnectionRefused
+        use std::io::ErrorKind;
+        match err.kind() {
+            ErrorKind::ConnectionRefused => p3::ErrorCode::ConnectionRefused,
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown => {
+                p3::ErrorCode::DestinationUnavailable
+            }
+            ErrorKind::TimedOut => p3::ErrorCode::ConnectionTimeout,
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                p3::ErrorCode::ConnectionTerminated
+            }
+            _ if is_address_family_unsupported(err) => p3::ErrorCode::DestinationUnavailable,
+            _ => p3::ErrorCode::ConnectionRefused,
+        }
     }
 
     /// Optional hook to configure the error code for TLS I/O errors.
+    ///
+    /// The default distinguishes terminated connections and, with the
+    /// `default-send-request` feature, rustls certificate errors and received
+    /// alerts. Other errors become `TLS-protocol-error`.
     #[cfg(feature = "p3")]
     fn p3_error_from_tls(&mut self, err: &std::io::Error) -> p3::ErrorCode {
         tracing::warn!("tls error: {err:?}");
-        p3::ErrorCode::TlsProtocolError
+        #[cfg(feature = "default-send-request")]
+        if let Some(err) = err
+            .get_ref()
+            .and_then(|err| err.downcast_ref::<rustls::Error>())
+        {
+            return match err {
+                rustls::Error::InvalidCertificate(_) => p3::ErrorCode::TlsCertificateError,
+                rustls::Error::AlertReceived(alert) => {
+                    p3::ErrorCode::TlsAlertReceived(p3::TlsAlertReceivedPayload {
+                        alert_id: Some(u8::from(*alert)),
+                        alert_message: None,
+                    })
+                }
+                _ => p3::ErrorCode::TlsProtocolError,
+            };
+        }
+        match err.kind() {
+            std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof => p3::ErrorCode::ConnectionTerminated,
+            _ => p3::ErrorCode::TlsProtocolError,
+        }
     }
 
     /// Optional hook to configure the error code for DNS errors.
@@ -398,6 +497,13 @@ pub trait WasiHttpHooks: Send {
             info_code: None,
         })
     }
+}
+
+// EAFNOSUPPORT has no corresponding stable ErrorKind.
+#[cfg(any(feature = "p2", feature = "p3"))]
+fn is_address_family_unsupported(err: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    Errno::from_io_error(err) == Some(Errno::AFNOSUPPORT)
 }
 
 /// Returns a value suitable for the `WasiHttpCtxView::hooks` field which has
@@ -418,3 +524,160 @@ impl<'a> Default for &'a mut dyn WasiHttpHooks {
 #[doc(hidden)]
 #[cfg(feature = "default-send-request")]
 impl WasiHttpHooks for [(); 0] {}
+
+/// A helper struct which implements [`HasData`] for the `wasi:http` APIs when
+/// used in combination with named imports.
+///
+/// This structure is similar in purpose to [`WasiHttp`] and is used
+/// when using the [`named_imports`] module for `wasi:http`. This structure
+/// serves as the `D` type parameter for `add_to_linker` functions.
+///
+/// [`named_imports`]: crate::p3::bindings::named_imports::wasi::http
+///
+/// # Meaning of the `T` parameter
+///
+/// Here the `T` must be something that implements [`WasiHttpNamedView`]. The
+/// corresponding `Data` for this type is [`WasiCtxNamedView`] which internally
+/// will contain `&mut T`.
+///
+/// Effectively you're going to implement [`WasiHttpNamedView`] for something in
+/// your embedding, and that's the `T` you'll fill in here.
+///
+/// # Examples
+///
+/// ```
+/// use wasmtime::component::{Linker, Component, ResourceTable};
+/// use wasmtime::{Engine, Result};
+/// use wasmtime_wasi::{NamedId, WasiCtxNamedView};
+/// use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpNamed, WasiHttpNamedView};
+/// use wasmtime_wasi_http::p2::bindings::named_imports;
+/// use std::collections::HashMap;
+///
+/// struct MyStoreState {
+///     table: ResourceTable,
+///     states: HashMap<NamedId, WasiHttpCtx>,
+/// }
+///
+/// fn main() -> Result<()> {
+///     let engine = Engine::default();
+///     let mut linker = Linker::new(&engine);
+///     let component = Component::new(&engine, "(component)")?;
+///     let mut name_map = HashMap::new();
+///
+///     named_imports::wasi::http::outgoing_handler::add_to_linker::<MyStoreState, WasiHttpNamed<MyStoreState>>(
+///         &mut linker,
+///         &component,
+///         |name| {
+///             let len = name_map.len();
+///             Ok(NamedId(*name_map.entry(name.to_string()).or_insert(len)))
+///         },
+///         |state| WasiCtxNamedView(state),
+///     )?;
+///     Ok(())
+/// }
+///
+/// impl WasiHttpNamedView for MyStoreState {
+///     fn http(&mut self, id: NamedId) -> WasiHttpCtxView<'_> {
+///         let ctx = self.states.get_mut(&id).expect("state for id");
+///         WasiHttpCtxView {
+///             ctx,
+///             table: &mut self.table,
+///             hooks: Default::default(),
+///         }
+///     }
+/// }
+/// ```
+pub struct WasiHttpNamed<T>(marker::PhantomData<fn() -> T>);
+
+impl<T> HasData for WasiHttpNamed<T>
+where
+    T: WasiHttpNamedView,
+{
+    type Data<'a> = WasiCtxNamedView<'a, T>;
+}
+
+/// A trait used to look up a specific `wasi:http` context for a named import.
+///
+/// This trait is used in conjunction with the [`named_imports`] bindings
+/// generated for all `wasi:http` interfaces. The purpose of this trait is for
+/// embedders to define how a [`NamedId`] maps to a particular `wasi:http`
+/// context, here returned as [`WasiHttpCtxView`]. Embedders are responsible
+/// for assigning meaning to [`NamedId`] values themselves. These IDs are
+/// assigned when [`add_named_to_linker`] is called, for example, as the
+/// `lookup` argument to that function.
+///
+/// When using [`add_named_to_linker`] it's sufficient to implement this trait
+/// for the `T` in `Store<T>`.
+///
+/// When using `add_to_linker` in the generated `bindings::named_imports`
+/// module then values implementing this live within the `T` of `Store<T>`, and
+/// be temporarily referenced in [`WasiCtxNamedView`] where internally that'll
+/// hold `WasiCtxNamedView(&mut your_type)`.
+///
+/// [`named_imports`]: crate::p3::bindings::named_imports
+/// [`add_named_to_linker`]: crate::p3::add_named_to_linker
+///
+/// # Examples
+///
+/// ```
+/// use wasmtime::component::{Linker, Component, ResourceTable};
+/// use wasmtime::{Engine, Result};
+/// use wasmtime_wasi::NamedId;
+/// use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpNamedView};
+/// use std::collections::HashMap;
+///
+/// struct MyStoreState {
+///     table: ResourceTable,
+///     states: HashMap<NamedId, WasiHttpCtx>,
+/// }
+///
+/// fn main() -> Result<()> {
+///     let engine = Engine::default();
+///     let mut linker = Linker::new(&engine);
+///     let component = Component::new(&engine, "(component)")?;
+///     let mut name_map = HashMap::new();
+///
+///     wasmtime_wasi_http::p3::add_named_to_linker::<MyStoreState>(
+///         &mut linker,
+///         &component,
+///         |_, name| {
+///             let len = name_map.len();
+///             Ok(NamedId(*name_map.entry(name.to_string()).or_insert(len)))
+///         },
+///     )?;
+///     Ok(())
+/// }
+///
+/// impl WasiHttpNamedView for MyStoreState {
+///     fn http(&mut self, id: NamedId) -> WasiHttpCtxView<'_> {
+///         let ctx = self.states.get_mut(&id).expect("state for id");
+///         WasiHttpCtxView {
+///             ctx,
+///             table: &mut self.table,
+///             hooks: Default::default(),
+///         }
+///     }
+/// }
+/// ```
+pub trait WasiHttpNamedView: Send + 'static {
+    /// Looks up the [`WasiHttpCtxView`] for the given [`NamedId`].
+    ///
+    /// This method will resolve the `id` specified to a specific HTTP context
+    /// that is available to be used. Note that this method is specifically
+    /// infallible meaning that an HTTP context must be returned and this cannot
+    /// generate a trap or panic or similar.
+    ///
+    /// Embedders are responsible for allocating [`NamedId`] and assigning
+    /// meaning to ids. When a `Linker` is populated embedders will have the
+    /// ability to generate a `NamedId` for all imports found, and then that
+    /// embedder-allocated id is then passed back here when the corresponding
+    /// imported function is invoked.
+    ///
+    /// It's strongly recommended, though not always required, that the
+    /// [`ResourceTable`] in the returned [`WasiHttpCtxView`] is the same table
+    /// that the default context, [`WasiHttpView::http`], uses. Resources
+    /// created through a named import can be used through interfaces bound to
+    /// the default context (and vice versa), and with separate tables those
+    /// lookups fail or find another context's resources.
+    fn http(&mut self, id: NamedId) -> WasiHttpCtxView<'_>;
+}

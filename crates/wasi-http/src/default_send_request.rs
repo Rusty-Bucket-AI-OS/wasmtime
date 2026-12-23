@@ -6,6 +6,7 @@ use core::task::{Poll, ready};
 use http::uri::Scheme;
 use http::{Request, Response};
 use http_body::Body;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -31,9 +32,47 @@ impl<T> TokioStream for T where T: AsyncRead + AsyncWrite + Send + Sync + Unpin 
 /// a result resolved from it will be forwarded to the guest on the future handle returned.
 ///
 /// This function performs no `Content-Length` validation.
+///
+/// HTTPS servers are verified against the Mozilla root certificates from the
+/// [`webpki-roots`] crate. Use [`default_send_request_with_tls_config`] to
+/// supply a different TLS configuration.
+///
+/// [`webpki-roots`]: https://docs.rs/webpki-roots
 pub async fn default_send_request(
+    req: Request<impl Body<Data = Bytes, Error = Error> + Send + 'static>,
+    options: Option<RequestOptions>,
+) -> Result<
+    (
+        Response<impl Body<Data = Bytes, Error = Error>>,
+        impl Future<Output = Result<(), Error>> + Send,
+    ),
+    Error,
+> {
+    default_send_request_with_tls_config(req, options, webpki_roots_tls_config()).await
+}
+
+/// Like [`default_send_request`], but uses `tls_config` for HTTPS requests.
+///
+/// This lets an embedder control how TLS connections are established, for
+/// example to:
+///
+/// * trust a private certificate authority, by adding it to the
+///   [`rustls::RootCertStore`];
+/// * authenticate with a client certificate, with
+///   [`rustls::ConfigBuilder::with_client_auth_cert`];
+/// * verify servers with the operating system's trust store, for example with
+///   the [`rustls-platform-verifier`] crate.
+///
+/// The connection always speaks HTTP/1.1, so `tls_config` must not offer
+/// another protocol, such as `h2`, in its ALPN protocols.
+///
+/// `tls_config` is not used for `http` requests.
+///
+/// [`rustls-platform-verifier`]: https://docs.rs/rustls-platform-verifier
+pub async fn default_send_request_with_tls_config(
     mut req: Request<impl Body<Data = Bytes, Error = Error> + Send + 'static>,
     options: Option<RequestOptions>,
+    tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<
     (
         Response<impl Body<Data = Bytes, Error = Error>>,
@@ -63,35 +102,32 @@ pub async fn default_send_request(
         .and_then(|r| r.between_bytes_timeout)
         .unwrap_or(Duration::from_secs(600));
 
-    let stream = match tokio::time::timeout(connect_timeout, TcpStream::connect(&authority)).await {
-        Ok(stream) => stream.map_err(Error::Connect)?,
-        Err(..) => return Err(Error::ConnectionTimeout),
-    };
-    let stream = if use_tls {
-        // derived from https://github.com/rustls/rustls/blob/main/examples/src/bin/simpleclient.rs
-        let root_cert_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_cert_store)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-        let domain = tls_server_name(&authority)?;
-        let stream = connector
-            .connect(domain, stream)
+    // `connect_timeout` covers everything up to a usable connection: the TCP
+    // connect, the TLS handshake, and the HTTP handshake.
+    let connect = async {
+        let stream = TcpStream::connect(&authority)
             .await
-            .map_err(Error::Tls)?;
-        stream.boxed()
-    } else {
-        stream.boxed()
-    };
-    let (mut sender, conn) = tokio::time::timeout(
-        connect_timeout,
+            .map_err(Error::Connect)?;
+        let stream = if use_tls {
+            let connector = tokio_rustls::TlsConnector::from(tls_config);
+            let domain = tls_server_name(&authority)?;
+            let stream = connector
+                .connect(domain, stream)
+                .await
+                .map_err(Error::Tls)?;
+            stream.boxed()
+        } else {
+            stream.boxed()
+        };
         // TODO: we should plumb the builder through the http context, and use it here
-        hyper::client::conn::http1::Builder::new().handshake(crate::io::TokioIo::new(stream)),
-    )
-    .await
-    .map_err(|_| Error::ConnectionTimeout)??;
+        hyper::client::conn::http1::Builder::new()
+            .handshake(crate::io::TokioIo::new(stream))
+            .await
+            .map_err(Error::from)
+    };
+    let (mut sender, conn) = tokio::time::timeout(connect_timeout, connect)
+        .await
+        .map_err(|_| Error::ConnectionTimeout)??;
 
     // at this point, the request contains the scheme and the authority, but
     // the http packet should only include those if addressing a proxy, so
@@ -203,6 +239,16 @@ pub async fn default_send_request(
         }
         Ok(())
     }))
+}
+
+fn webpki_roots_tls_config() -> Arc<rustls::ClientConfig> {
+    let root_cert_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
+    };
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_cert_store)
+        .with_no_client_auth();
+    Arc::new(config)
 }
 
 /// Resolve the rustls [`ServerName`] used for TLS certificate verification from

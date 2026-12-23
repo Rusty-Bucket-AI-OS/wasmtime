@@ -2,6 +2,8 @@
 use crate::component;
 use crate::core;
 use crate::spectest::*;
+#[cfg(feature = "component-model")]
+use json_from_wast::CoreConst;
 use json_from_wast::{Action, Command, Const, WasmFile, WasmFileType};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -253,6 +255,22 @@ impl WastContext {
                 caller.gc(None)?;
                 Ok(())
             })?;
+        self.core_linker.func_wrap(
+            "wasmtime",
+            "set-fuel",
+            |mut caller: Caller<_>, fuel: u64| caller.set_fuel(fuel),
+        )?;
+        self.core_linker
+            .func_wrap("wasmtime", "get-fuel", |caller: Caller<_>| {
+                caller.get_fuel()
+            })?;
+        self.core_linker.func_wrap(
+            "wasmtime",
+            "new-externref",
+            |mut caller: Caller<_>, x: u32| -> Result<Option<Rooted<ExternRef>>> {
+                Ok(Some(ExternRef::new(&mut caller, x)?))
+            },
+        )?;
         #[cfg(feature = "component-model")]
         {
             let mut i = self.component_linker.instance("wasmtime")?;
@@ -269,6 +287,12 @@ impl WastContext {
             )?;
             i.func_wrap("gc", |mut store, (): ()| {
                 store.as_context_mut().gc(None)?;
+                Ok(())
+            })?;
+            i.func_wrap("set-hostcall-fuel", |mut store, (fuel,): (u64,)| {
+                store
+                    .as_context_mut()
+                    .set_hostcall_fuel(usize::try_from(fuel).unwrap_or(usize::MAX));
                 Ok(())
             })?;
         }
@@ -326,7 +350,12 @@ impl WastContext {
                     };
 
                     Ok(match result {
-                        Ok(()) => Outcome::Ok(Results::Core(results)),
+                        Ok(()) => {
+                            // Results are unrooted; root them all at once so
+                            // that they survive the comparisons below.
+                            Val::ensure_all_rooted(&mut self.core_store, &mut results)?;
+                            Outcome::Ok(Results::Core(results))
+                        }
                         Err(e) => Outcome::Trap(e),
                     })
                 }
@@ -336,6 +365,12 @@ impl WastContext {
                         .iter()
                         .map(|v| match v {
                             Const::Component(v) => component::val(v),
+                            Const::Core(CoreConst::F32 { value }) => {
+                                Ok(component::Val::Float32(f32::from_bits(value.to_bits())))
+                            }
+                            Const::Core(CoreConst::F64 { value }) => {
+                                Ok(component::Val::Float64(f64::from_bits(value.to_bits())))
+                            }
                             _ => bail!("expected component function, found other argument {v:?}"),
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -495,9 +530,9 @@ impl WastContext {
             #[cfg(feature = "component-model")]
             Export::Component(..) => bail!("no global named `{field}`"),
         };
-        Ok(Outcome::Ok(Results::Core(vec![
-            global.get(&mut self.core_store),
-        ])))
+        let mut val = global.get(&mut self.core_store);
+        val.ensure_rooted(&mut self.core_store)?;
+        Ok(Outcome::Ok(Results::Core(vec![val])))
     }
 
     fn assert_return(&mut self, result: Outcome, results: &[Const]) -> Result<()> {
@@ -521,12 +556,17 @@ impl WastContext {
                     bail!("expected {} results found {}", results.len(), values.len());
                 }
                 for (i, (v, e)) in values.iter().zip(results).enumerate() {
-                    let e = match e {
-                        Const::Component(val) => val,
+                    match (e, v) {
+                        (Const::Component(e), v) => component::match_val(e, v),
+                        (Const::Core(CoreConst::F32 { value }), component::Val::Float32(v)) => {
+                            core::match_f32(v.to_bits(), value)
+                        }
+                        (Const::Core(CoreConst::F64 { value }), component::Val::Float64(v)) => {
+                            core::match_f64(v.to_bits(), value)
+                        }
                         _ => bail!("expected component value found other value {e:?}"),
-                    };
-                    component::match_val(e, v)
-                        .with_context(|| format!("result {i} didn't match"))?;
+                    }
+                    .with_context(|| format!("result {i} didn't match"))?;
                 }
             }
         }
@@ -548,10 +588,6 @@ impl WastContext {
             || (expected.contains("null function") && (actual.contains("uninitialized element") || actual.contains("null reference")))
             // GC tests say "null $kind reference" but we just say "null reference".
             || (expected.contains("null") && expected.contains("reference") && actual.contains("null reference"))
-            // upstream component model tests expect slightly different error
-            // messages than we generate.
-            || (expected.contains("cannot write") && actual.contains("cannot write"))
-            || (expected.contains("cannot read") && actual.contains("cannot read"))
         {
             return Ok(());
         }
@@ -700,7 +736,7 @@ impl WastContext {
                 self.register(name.as_deref(), &as_)?;
             }
             Action { action, line: _ } => {
-                self.perform_action(&action)?;
+                self.perform_action(&action)?.into_result()?;
             }
             AssertReturn {
                 action,

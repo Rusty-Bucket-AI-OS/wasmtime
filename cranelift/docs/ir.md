@@ -443,6 +443,11 @@ optimizations.
 | notrap   | Memory is assumed to be [accessible]. |
 | aligned  | Trapping allowed for misaligned accesses. |
 | readonly | The data at the specified address will not modified between when this function is called and exited. |
+| volatile | The access must happen exactly as written: it is never removed or merged with another access. |
+
+Unlike the other flags, `volatile` restricts optimizations rather than enabling
+them. It is meant for accesses with side effects, such as memory-mapped I/O,
+and cannot be combined with `readonly` or `can_move`.
 
 When the `accessible` flag is set, the behavior is undefined if the memory
 is not [accessible].
@@ -549,6 +554,35 @@ GV = [colocated] symbol Name
     :arg Name: External name.
     :result GV: Global value.
 
+### Stack limits
+
+A function may declare a stack limit in its preamble, as a global value. The
+prologue then checks that the function's stack frame (plus the frame-setup area
+of any function it calls) fits above that limit, assuming a downward-growing
+stack, and takes an overflow action if it doesn't. Leaf functions with no stack
+frame need no check. Currently the global value must be a `vmctx` or a chain
+of `load`s based on one.
+
+```
+stack_limit = GV
+stack_limit = GV, handler = FN
+```
+
+In the first form, the overflow action is to trap with the `stack_overflow`
+trap code.
+
+In the second form, the overflow action is a tail call to the function
+`FN`, which must be declared `colocated` and must have parameters that
+are a prefix of this function's parameters. This form is only
+supported for functions using the `tail` calling convention, and the
+handler must use it too; neither signature may have an `sret`
+parameter, but there are no restrictions on return values. The check
+is done at the very start of the function, before any frame setup, and
+the tail call is a direct jump: so on entry to the handler the stack
+pointer, the return address (whether in a register or on the stack),
+and all argument registers are exactly as they were on entry to this
+function. The handler must not return.
+
 ### Constant materialization
 
 A few instructions have variants that take immediate operands, but in general
@@ -643,7 +677,7 @@ slot on the stack for its entire live range. Since the live range of an SSA
 value can be quite large, it is sometimes beneficial to split the live range
 into smaller parts.
 
-A live range is split by creating new SSA values that are copies or the
+A live range is split by creating new SSA values that are copies of the
 original value or each other. The copies are created by inserting `copy`,
 `spill`, or `fill` instructions, depending on whether the values
 are assigned to registers or stack slots.

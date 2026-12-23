@@ -12,16 +12,15 @@ use super::{
     UImm5, UImm6, UImm12Scaled, VecMisc2, VectorSize, fp_reg, lower_condcode, stack_reg,
     writable_link_reg, writable_zero_reg, zero_reg,
 };
-use crate::ir::{ArgumentExtension, condcodes};
-use crate::isa;
+use crate::ir::condcodes;
 use crate::isa::aarch64::AArch64Backend;
 use crate::isa::aarch64::inst::{FPULeftShiftImm, FPURightShiftImm, ReturnCallInfo};
 use crate::machinst::isle::*;
 use crate::{
     binemit::CodeOffset,
     ir::{
-        AtomicRmwOp, BlockCall, ExternalName, Inst, InstructionData, MemFlagsData, TrapCode, Value,
-        ValueList, immediates::*, types::*,
+        BlockCall, ExternalName, Inst, InstructionData, MemFlagsData, TrapCode, Value, ValueList,
+        immediates::*, types::*,
     },
     isa::aarch64::abi::AArch64MachineDeps,
     isa::aarch64::inst::SImm7Scaled,
@@ -41,7 +40,7 @@ type BoxReturnCallInfo = Box<ReturnCallInfo<ExternalName>>;
 type BoxReturnCallIndInfo = Box<ReturnCallInfo<Reg>>;
 type VecMachLabel = Vec<MachLabel>;
 type BoxExternalName = Box<ExternalName>;
-type VecArgPair = Vec<ArgPair>;
+type BoxedSliceArgPair = Box<[ArgPair]>;
 type BoxAtomicCAS128Args = Box<AtomicCAS128Args>;
 
 /// The main entry point for lowering with ISLE.
@@ -128,8 +127,8 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             .abi_mut()
             .accumulate_tail_args_size(new_stack_arg_size);
 
-        let key =
-            AArch64MachineDeps::select_api_key(&self.backend.isa_flags, isa::CallConv::Tail, true);
+        let call_conv = self.lower_ctx.abi().call_conv();
+        let key = AArch64MachineDeps::select_api_key(&self.backend.isa_flags, call_conv, true);
 
         Box::new(ReturnCallInfo {
             dest,
@@ -137,6 +136,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             key,
             sign_return_address_all: self.backend.isa_flags.sign_return_address_all(),
             new_stack_arg_size,
+            call_conv,
         })
     }
 
@@ -151,8 +151,22 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             .abi_mut()
             .accumulate_tail_args_size(new_stack_arg_size);
 
-        let key =
-            AArch64MachineDeps::select_api_key(&self.backend.isa_flags, isa::CallConv::Tail, true);
+        let call_conv = self.lower_ctx.abi().call_conv();
+        let key = AArch64MachineDeps::select_api_key(&self.backend.isa_flags, call_conv, true);
+
+        // `return_call_indirect` keeps the callee address in `x9` (see
+        // `aarch64_get_operands`), so it must be neither an argument
+        // register nor restored by the callee-save epilogue.
+        let x9 = super::regs::xreg(9);
+        debug_assert!(
+            uses.iter().all(|u| u.preg != x9),
+            "x9 is used to pass an argument in the {call_conv} calling convention"
+        );
+        debug_assert!(
+            AArch64MachineDeps::get_regs_clobbered_by_call(call_conv, false)
+                .contains(super::regs::xreg_preg(9)),
+            "x9 is callee-saved in the {call_conv} calling convention"
+        );
 
         Box::new(ReturnCallInfo {
             dest,
@@ -160,6 +174,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
             key,
             sign_return_address_all: self.backend.isa_flags.sign_return_address_all(),
             new_stack_arg_size,
+            call_conv,
         })
     }
 
@@ -342,7 +357,7 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
     /// This is target-word-size dependent.  And it excludes booleans and reftypes.
     fn valid_atomic_transaction(&mut self, ty: Type) -> Option<Type> {
         match ty {
-            I8 | I16 | I32 | I64 => Some(ty),
+            I8 | I16 | I32 | I64 | I128 => Some(ty),
             _ => None,
         }
     }
@@ -522,6 +537,10 @@ impl Context for IsleContext<'_, '_, MInst, AArch64Backend> {
 
     fn u8_into_uimm5(&mut self, x: u8) -> UImm5 {
         UImm5::maybe_from_u8(x).unwrap()
+    }
+
+    fn u8_into_uimm6(&mut self, x: u8) -> UImm6 {
+        UImm6::maybe_from_u8(x).unwrap()
     }
 
     fn u8_into_imm12(&mut self, x: u8) -> Imm12 {

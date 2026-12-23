@@ -57,6 +57,9 @@ impl From<GetLibcallFn> for HostCallee {
 
 /// How to interpret the results of a host function.
 enum HostResult {
+    /// Normal result, can't trap, just returned to wasm.
+    Normal,
+
     /// The host function returns the sentinel specified which is interpreted
     /// and translated to the real return value.
     Sentinel(TrapSentinel),
@@ -342,6 +345,7 @@ impl<'a> TrampolineCompiler<'a> {
                                 me.index_value(*instance),
                                 me.index_value(*ty),
                                 me.index_value(*options),
+                                // FIXME(#4311): needs memory64 handling
                                 me.builder
                                     .ins()
                                     .iconst(ir::types::I32, i64::from(info.size32)),
@@ -379,6 +383,7 @@ impl<'a> TrampolineCompiler<'a> {
                                 me.index_value(*instance),
                                 me.index_value(*ty),
                                 me.index_value(*options),
+                                // FIXME(#4311): needs memory64 handling
                                 me.builder
                                     .ins()
                                     .iconst(ir::types::I32, i64::from(info.size32)),
@@ -611,6 +616,16 @@ impl<'a> TrampolineCompiler<'a> {
                     |_, _| {},
                 );
             }
+            Trampoline::ResourceTransferBorrowToOwner { ty } => {
+                self.translate_libcall(
+                    host::resource_transfer_borrow_to_owner,
+                    TrapSentinel::NegativeOne,
+                    WasmArgs::InRegisters,
+                    |me, params| {
+                        params.push(me.index_value(*ty));
+                    },
+                );
+            }
             Trampoline::PrepareCall { memory } => {
                 self.translate_libcall(
                     host::prepare_call,
@@ -622,7 +637,10 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::SyncStartCall { callback } => {
+            Trampoline::StartCall {
+                callback,
+                post_return,
+            } => {
                 let pointer_type = self.isa.pointer_type();
                 let (values_vec_ptr, len) = self.compiler.allocate_stack_array_and_spill_args(
                     &mut self.alias_regions,
@@ -632,7 +650,7 @@ impl<'a> TrampolineCompiler<'a> {
                 );
                 let values_vec_len = self.builder.ins().iconst(pointer_type, i64::from(len));
                 self.translate_libcall(
-                    host::sync_start,
+                    host::start_call,
                     HostResult::MultiValue {
                         ptr: Some(values_vec_ptr),
                         len: Some(values_vec_len),
@@ -641,25 +659,9 @@ impl<'a> TrampolineCompiler<'a> {
                     |me, params| {
                         let vmctx = params[0];
                         params.push(me.load_callback(vmctx, *callback));
+                        params.push(me.load_post_return(vmctx, *post_return));
                         params.push(values_vec_ptr);
                         params.push(values_vec_len);
-                    },
-                );
-            }
-            Trampoline::AsyncStartCall {
-                callback,
-                post_return,
-            } => {
-                self.translate_libcall(
-                    host::async_start,
-                    TrapSentinel::NegativeOne,
-                    WasmArgs::InRegisters,
-                    |me, params| {
-                        let vmctx = params[0];
-                        params.extend([
-                            me.load_callback(vmctx, *callback),
-                            me.load_post_return(vmctx, *post_return),
-                        ]);
                     },
                 );
             }
@@ -692,6 +694,14 @@ impl<'a> TrampolineCompiler<'a> {
                 let (mut traps, builder) = self.traps();
                 traps.trap(builder, code);
             }
+            Trampoline::HostcallFuel => {
+                self.translate_libcall(
+                    host::hostcall_fuel,
+                    HostResult::Normal,
+                    WasmArgs::InRegisters,
+                    |_, _| {},
+                );
+            }
             Trampoline::EnterSyncCall => {
                 self.translate_libcall(
                     host::enter_sync_call,
@@ -721,6 +731,8 @@ impl<'a> TrampolineCompiler<'a> {
                 start_func_table_idx,
                 start_func_ty_idx,
             } => {
+                // FIXME(#4311): the wasm arguments are `i64` for a 64-bit
+                // table or an `i64` closure, but the libcall takes `u32`s
                 self.translate_libcall(
                     host::thread_new_indirect,
                     TrapSentinel::NegativeOne,
@@ -742,111 +754,63 @@ impl<'a> TrampolineCompiler<'a> {
                     },
                 );
             }
-            Trampoline::ThreadSuspend {
-                instance,
-                cancellable,
-            } => {
+            Trampoline::ThreadSuspend { instance } => {
                 self.translate_libcall(
                     host::thread_suspend,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
                         params.push(me.index_value(*instance));
-                        params.push(
-                            me.builder
-                                .ins()
-                                .iconst(ir::types::I8, i64::from(*cancellable)),
-                        );
                     },
                 );
             }
-            Trampoline::ThreadYield {
-                instance,
-                cancellable,
-            } => {
+            Trampoline::ThreadYield { instance } => {
                 self.translate_libcall(
                     host::thread_yield,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
                         params.push(me.index_value(*instance));
-                        params.push(
-                            me.builder
-                                .ins()
-                                .iconst(ir::types::I8, i64::from(*cancellable)),
-                        );
                     },
                 );
             }
-            Trampoline::ThreadSuspendThenResume {
-                instance,
-                cancellable,
-            } => {
+            Trampoline::ThreadSuspendThenResume { instance } => {
                 self.translate_libcall(
                     host::thread_suspend_then_resume,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
                         params.push(me.index_value(*instance));
-                        params.push(
-                            me.builder
-                                .ins()
-                                .iconst(ir::types::I8, i64::from(*cancellable)),
-                        );
                     },
                 );
             }
-            Trampoline::ThreadYieldThenResume {
-                instance,
-                cancellable,
-            } => {
+            Trampoline::ThreadYieldThenResume { instance } => {
                 self.translate_libcall(
                     host::thread_yield_then_resume,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
                         params.push(me.index_value(*instance));
-                        params.push(
-                            me.builder
-                                .ins()
-                                .iconst(ir::types::I8, i64::from(*cancellable)),
-                        );
                     },
                 );
             }
-            Trampoline::ThreadSuspendThenPromote {
-                instance,
-                cancellable,
-            } => {
+            Trampoline::ThreadSuspendThenPromote { instance } => {
                 self.translate_libcall(
                     host::thread_suspend_then_promote,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
                         params.push(me.index_value(*instance));
-                        params.push(
-                            me.builder
-                                .ins()
-                                .iconst(ir::types::I8, i64::from(*cancellable)),
-                        );
                     },
                 );
             }
-            Trampoline::ThreadYieldThenPromote {
-                instance,
-                cancellable,
-            } => {
+            Trampoline::ThreadYieldThenPromote { instance } => {
                 self.translate_libcall(
                     host::thread_yield_then_promote,
                     TrapSentinel::NegativeOne,
                     WasmArgs::InRegisters,
                     |me, params| {
                         params.push(me.index_value(*instance));
-                        params.push(
-                            me.builder
-                                .ins()
-                                .iconst(ir::types::I8, i64::from(*cancellable)),
-                        );
                     },
                 );
             }
@@ -1021,6 +985,10 @@ impl<'a> TrampolineCompiler<'a> {
         let result_ty = result.map(|v| self.builder.func.dfg.value_type(v));
         let expected = self.signature.results();
         match host_result.into() {
+            HostResult::Normal => {
+                assert_eq!(expected.len(), 1);
+                self.abi_store_results(&[result.unwrap()]);
+            }
             HostResult::Sentinel(TrapSentinel::NegativeOne) => {
                 assert_eq!(expected.len(), 1);
                 let (result, result_ty) = (result.unwrap(), result_ty.unwrap());
@@ -1189,7 +1157,7 @@ impl<'a> TrampolineCompiler<'a> {
             }
 
             if self.compiler.tunables.concurrency_support {
-                Some(self.enter_sync_call_inline(instance, def.instance))
+                Some(self.enter_sync_call_inline(def.instance))
             } else {
                 None
             }
@@ -1286,25 +1254,19 @@ impl<'a> TrampolineCompiler<'a> {
     /// otherwise do eagerly.
     fn enter_sync_call_inline(
         &mut self,
-        caller_instance: RuntimeComponentInstanceIndex,
         callee_instance: RuntimeComponentInstanceIndex,
     ) -> ir::StackSlot {
         let vmctx = self.caller_vmctx();
-        let caller_instance = self
-            .builder
-            .ins()
-            .iconst(ir::types::I32, i64::from(caller_instance.as_u32()));
         let callee_async = self.builder.ins().iconst(ir::types::I32, 0);
         let callee_instance = self
             .builder
             .ins()
             .iconst(ir::types::I32, i64::from(callee_instance.as_u32()));
-        crate::component_sync_call::enter(
+        crate::func_environ::component_sync_call::enter(
             &mut self.builder,
             &mut self.alias_regions,
             vmctx,
-            crate::component_sync_call::EnterArgs {
-                caller_instance,
+            crate::func_environ::component_sync_call::EnterArgs {
                 callee_async,
                 callee_instance,
             },
@@ -1316,11 +1278,24 @@ impl<'a> TrampolineCompiler<'a> {
         // Note that the helper here wants a core wasm vmctx, not a component
         // one like `vmctx` is in this function.
         let caller_vmctx = self.caller_vmctx();
-        let slow = crate::component_sync_call::exit(
+        let slow = crate::func_environ::component_sync_call::exit(
             &mut self.builder,
             &mut self.alias_regions,
             caller_vmctx,
             slot,
+        );
+
+        // The trampoline that we're compiling already did this on entry, but by
+        // being here in `exit_sync_call_inline` it means that a wasm destructor
+        // was previously invoked. In that situation the wasm might have made
+        // its own host call which clobbered the saved fp/pc. Restore the fp/pc
+        // here to what it should be before calling back into the host.
+        let vm_store_context = self.load_vm_store_context();
+        super::save_last_wasm_exit_fp_and_pc(
+            &mut self.builder,
+            self.isa.pointer_type(),
+            &mut self.alias_regions,
+            vm_store_context,
         );
 
         let call = self.call_libcall(vmctx, host::exit_sync_call, &[vmctx]);
@@ -1476,13 +1451,14 @@ impl<'a> TrampolineCompiler<'a> {
             // directly from guest wasm, so no check is needed.
             Trampoline::ResourceTransferOwn
             | Trampoline::ResourceTransferBorrow
+            | Trampoline::ResourceTransferBorrowToOwner { .. }
             | Trampoline::PrepareCall { .. }
-            | Trampoline::SyncStartCall { .. }
-            | Trampoline::AsyncStartCall { .. }
+            | Trampoline::StartCall { .. }
             | Trampoline::FutureTransfer
             | Trampoline::StreamTransfer
             | Trampoline::ErrorContextTransfer
             | Trampoline::Trap(_)
+            | Trampoline::HostcallFuel
             | Trampoline::EnterSyncCall
             | Trampoline::ExitSyncCall
             | Trampoline::Transcoder { .. } => return,
@@ -1689,6 +1665,7 @@ impl ComponentCompiler for Compiler {
                     sig,
                     symbol,
                     wasmtime_environ::component::VMCOMPONENT_MAGIC,
+                    None,
                     |alias_regions, _pointer_type, cursor, vmctx| {
                         alias_regions
                             .vmcomponent()
@@ -1768,6 +1745,7 @@ impl ComponentCompiler for Compiler {
                     &wasm_func_ty,
                     symbol,
                     wasmtime_environ::component::VMCOMPONENT_MAGIC,
+                    None,
                     |alias_regions, _pointer_type, cursor, vmctx| {
                         alias_regions
                             .vmcomponent()
@@ -1970,11 +1948,28 @@ impl TrampolineCompiler<'_> {
             }
 
             Transcode::Utf8ToUtf16
-            | Transcode::Utf16ToCompactProbablyUtf16
             | Transcode::Utf8ToCompactUtf16
             | Transcode::Utf16ToCompactUtf16 => {
                 self.raise_if_transcode_trapped(results[0]);
                 raw_results.push(self.cast_from_pointer(results[0], to64));
+            }
+
+            Transcode::Utf16ToCompactProbablyUtf16 => {
+                self.raise_if_transcode_trapped(results[0]);
+                let mut len = self.cast_from_pointer(results[0], to64);
+
+                // The libcall's utf16 tag is not the high bit of a 64-bit
+                // memory's pointer width, so move it there.
+                if to64 {
+                    let tag = Transcode::UTF16_TO_COMPACT_PROBABLY_UTF16_TAG;
+                    let tag_bit = self.builder.ins().band_imm_u(len, i64::from(tag));
+                    let untagged = self.builder.ins().bxor(len, tag_bit);
+                    let shift = i64::from(63 - tag.trailing_zeros());
+                    let new_tag_bit = self.builder.ins().ishl_imm_u(tag_bit, shift);
+                    len = self.builder.ins().bor(untagged, new_tag_bit);
+                }
+
+                raw_results.push(len);
             }
 
             Transcode::Latin1ToUtf8
@@ -2010,17 +2005,7 @@ impl TrampolineCompiler<'_> {
     // Helper function to cast a core wasm input to a host pointer type
     // which will go into the host libcall.
     fn cast_to_pointer(&mut self, val: ir::Value, is64: bool) -> ir::Value {
-        let pointer_type = self.isa.pointer_type();
-        let host64 = pointer_type == ir::types::I64;
-        if is64 == host64 {
-            val
-        } else if !is64 {
-            assert!(host64);
-            self.builder.ins().uextend(pointer_type, val)
-        } else {
-            assert!(!host64);
-            self.builder.ins().ireduce(pointer_type, val)
-        }
+        crate::cast_to_pointer(&mut self.builder, self.isa.pointer_type(), val, is64)
     }
 
     // Helper to cast a host pointer integer type to the destination type.

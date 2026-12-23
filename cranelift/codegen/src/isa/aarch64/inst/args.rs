@@ -108,6 +108,16 @@ impl ExtendOp {
     pub fn bits(self) -> u8 {
         self as u8
     }
+
+    /// The width in bits of the value being extended.
+    pub fn from_bits(self) -> u8 {
+        match self {
+            Self::UXTB | Self::SXTB => 8,
+            Self::UXTH | Self::SXTH => 16,
+            Self::UXTW | Self::SXTW => 32,
+            Self::UXTX | Self::SXTX => 64,
+        }
+    }
 }
 
 //=============================================================================
@@ -395,6 +405,10 @@ impl PrettyPrint for AMode {
                 format!("[sp], {simm9}")
             }
             AMode::Const { addr } => format!("[const({})]", addr.as_u32()),
+            &AMode::ConstPageOff { rn, addr } => {
+                let rn = pretty_print_reg(rn);
+                format!("[{rn}, const({})@pageoff]", addr.as_u32())
+            }
 
             // Eliminated by `mem_finalize()`.
             &AMode::SPOffset { .. }

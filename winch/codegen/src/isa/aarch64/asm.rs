@@ -19,15 +19,15 @@ use cranelift_codegen::isa::aarch64::inst::{
     VecRRNarrowOp, VecRRPairLongOp, VecRRRLongModOp, VecRRRLongOp, VecShiftImmOp,
 };
 use cranelift_codegen::{
-    Final, MachBuffer, MachBufferFinalized, MachInst, MachInstEmit, MachInstEmitState, MachLabel,
-    Writable,
+    MachBuffer, MachBufferFinalized, MachBuffers, MachInst, MachInstEmit, MachInstEmitState,
+    MachLabel, Writable,
     ir::{ExternalName, MemFlagsData, SourceLoc, TrapCode, UserExternalNameRef},
     isa::aarch64::inst::{
         self, ALUOp, ALUOp3, AMode, BitOp, BranchTarget, Cond, CondBrKind, ExtendOp,
         FPULeftShiftImm, FPUOp1, FPUOp2,
         FPUOpRI::{self, UShr32, UShr64},
         FPUOpRIMod, FPURightShiftImm, FpuRoundMode, Imm12, ImmLogic, ImmShift, Inst, IntToFpuOp,
-        PairAMode, ScalarSize, VecALUOp, VecLanesOp, VecMisc2, VectorSize,
+        PairAMode, ReturnCallInfo, ScalarSize, VecALUOp, VecLanesOp, VecMisc2, VectorSize,
         emit::{EmitInfo, EmitState},
     },
     settings,
@@ -126,11 +126,12 @@ impl Assembler {
 
 impl Assembler {
     /// Return the emitted code.
-    pub fn finalize(mut self, loc: Option<SourceLoc>) -> MachBufferFinalized<Final> {
-        let stencil = self
+    pub fn finalize(mut self, loc: Option<SourceLoc>) -> MachBufferFinalized {
+        let mut buffer = self
             .buffer
             .finish(&self.pool.constants(), self.emit_state.ctrl_plane_mut());
-        stencil.apply_base_srcloc(loc.unwrap_or_default())
+        buffer.apply_base_srcloc(loc.unwrap_or_default());
+        buffer
     }
 
     fn emit(&mut self, inst: Inst) {
@@ -143,13 +144,21 @@ impl Assembler {
             let jmp = Inst::Jump {
                 dest: BranchTarget::Label(label),
             };
-            jmp.emit(&mut self.buffer, &self.emit_info, &mut self.emit_state);
+            jmp.emit(
+                &mut MachBuffers::text_only(&mut self.buffer),
+                &self.emit_info,
+                &mut self.emit_state,
+            );
             self.buffer
                 .emit_island(needed_space, self.emit_state.ctrl_plane_mut());
             self.buffer
                 .bind_label(label, self.emit_state.ctrl_plane_mut());
         }
-        inst.emit(&mut self.buffer, &self.emit_info, &mut self.emit_state);
+        inst.emit(
+            &mut MachBuffers::text_only(&mut self.buffer),
+            &self.emit_info,
+            &mut self.emit_state,
+        );
     }
 
     /// Adds a constant to the constant pool, returning its address.
@@ -1272,13 +1281,22 @@ impl Assembler {
     }
 
     pub fn extend(&mut self, rn: Reg, rd: WritableReg, kind: ExtendKind) {
-        self.emit(Inst::Extend {
-            rd: rd.map(Into::into),
-            rn: rn.into(),
-            signed: kind.signed(),
-            from_bits: kind.from_bits(),
-            to_bits: kind.to_bits(),
-        })
+        use inst::args::OperandSize;
+
+        let (op, to) = match kind {
+            ExtendKind::Unsigned(Extend::I32Extend8) => (ExtendOp::UXTB, OperandSize::Size32),
+            ExtendKind::Unsigned(Extend::I32Extend16) => (ExtendOp::UXTH, OperandSize::Size32),
+            ExtendKind::Unsigned(Extend::I64Extend8) => (ExtendOp::UXTB, OperandSize::Size64),
+            ExtendKind::Unsigned(Extend::I64Extend16) => (ExtendOp::UXTH, OperandSize::Size64),
+            ExtendKind::Unsigned(Extend::I64Extend32) => (ExtendOp::UXTW, OperandSize::Size64),
+            ExtendKind::Signed(Extend::I32Extend8) => (ExtendOp::SXTB, OperandSize::Size32),
+            ExtendKind::Signed(Extend::I32Extend16) => (ExtendOp::SXTH, OperandSize::Size32),
+            ExtendKind::Signed(Extend::I64Extend8) => (ExtendOp::SXTB, OperandSize::Size64),
+            ExtendKind::Signed(Extend::I64Extend16) => (ExtendOp::SXTH, OperandSize::Size64),
+            ExtendKind::Signed(Extend::I64Extend32) => (ExtendOp::SXTW, OperandSize::Size64),
+        };
+
+        self.emit(Inst::gen_extend(rd.map(Into::into), rn.into(), op, to))
     }
 
     /// Bitwise AND (shifted register), setting flags.
@@ -1481,6 +1499,16 @@ impl Assembler {
         })
     }
 
+    /// Load the address of the function referenced by `name`, which must be
+    /// located within the same text section, into `rd`.
+    pub fn load_func_addr(&mut self, name: UserExternalNameRef, rd: WritableReg) {
+        self.emit(Inst::LoadExtNameNear {
+            rd: rd.map(Into::into),
+            name: Box::new(ExternalName::user(name)),
+            offset: 0,
+        });
+    }
+
     /// Emit an indirect call to a function whose address is
     /// stored the `callee` register.
     pub fn call_with_reg(&mut self, callee: Reg, call_conv: CallingConvention) {
@@ -1489,6 +1517,38 @@ impl Assembler {
                 callee.into(),
                 call_conv.into(),
             )),
+        })
+    }
+
+    /// Emit a direct tail jump to a named target.
+    pub fn tail_jump_with_name(&mut self, name: UserExternalNameRef) {
+        // Winch has already replaced the frame, so the generic Cranelift
+        // return-call sequence must see a zero-sized default frame here.
+        self.emit(Inst::ReturnCall {
+            info: Box::new(ReturnCallInfo {
+                dest: ExternalName::user(name),
+                uses: Default::default(),
+                new_stack_arg_size: 0,
+                key: None,
+                sign_return_address_all: false,
+                call_conv: cranelift_codegen::isa::CallConv::Tail,
+            }),
+        })
+    }
+
+    /// Emit an indirect tail jump to the address in `callee`.
+    pub fn tail_jump_with_reg(&mut self, callee: Reg) {
+        // Winch has already replaced the frame, so the generic Cranelift
+        // return-call sequence must see a zero-sized default frame here.
+        self.emit(Inst::ReturnCallInd {
+            info: Box::new(ReturnCallInfo {
+                dest: callee.into(),
+                uses: Default::default(),
+                new_stack_arg_size: 0,
+                key: None,
+                sign_return_address_all: false,
+                call_conv: cranelift_codegen::isa::CallConv::Tail,
+            }),
         })
     }
 

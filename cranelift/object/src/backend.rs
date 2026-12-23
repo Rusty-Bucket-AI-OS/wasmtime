@@ -448,9 +448,16 @@ impl Module for ObjectModule {
         info!("defining function {}: {}", func_id, ctx.func.display());
 
         let res = ctx.compile(self.isa(), ctrl_plane)?;
-        let alignment = res.buffer.alignment as u64;
+        let alignment = res.buffer.min_alignment as u64;
 
         let compiled = ctx.compiled_code().unwrap();
+        if compiled.constants.is_some() {
+            return Err(ModuleError::Compilation(
+                cranelift_codegen::CodegenError::Unsupported(
+                    "cranelift-object does not support the `separate_constant_pool` setting".into(),
+                ),
+            ));
+        }
         #[cfg(feature = "unwind")]
         let unwind_info = if self.unwind.is_some() {
             compiled.create_unwind_info(self.isa())?
@@ -592,21 +599,6 @@ impl Module for ObjectModule {
             section
         };
 
-        if used {
-            match self.object.format() {
-                object::BinaryFormat::Elf => match self.object.section_flags_mut(section) {
-                    SectionFlags::Elf { sh_flags, .. } => *sh_flags |= elf::SHF_GNU_RETAIN,
-                    _ => unreachable!(),
-                },
-                object::BinaryFormat::Coff => {}
-                object::BinaryFormat::MachO => match self.object.symbol_flags_mut(symbol) {
-                    SymbolFlags::MachO { n_desc, .. } => *n_desc |= macho::N_NO_DEAD_STRIP,
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            }
-        }
-
         let align = std::cmp::max(align.unwrap_or(1), self.isa.symbol_alignment());
         let offset = match *init {
             Init::Uninitialized => {
@@ -625,6 +617,21 @@ impl Module for ObjectModule {
                 offset,
                 relocs,
             });
+        }
+
+        if used {
+            match self.object.format() {
+                object::BinaryFormat::Elf => match self.object.section_flags_mut(section) {
+                    SectionFlags::Elf { sh_flags, .. } => *sh_flags |= elf::SHF_GNU_RETAIN,
+                    _ => unreachable!(),
+                },
+                object::BinaryFormat::Coff => {}
+                object::BinaryFormat::MachO => match self.object.symbol_flags_mut(symbol) {
+                    SymbolFlags::MachO { n_desc, .. } => *n_desc |= macho::N_NO_DEAD_STRIP,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
         }
         Ok(())
     }
@@ -1030,6 +1037,16 @@ impl ObjectModule {
                 encoding: RelocationEncoding::S390xDbl,
                 size: 32,
             },
+            Reloc::S390xGOTRel32Dbl => {
+                assert_eq!(
+                    self.object.format(),
+                    object::BinaryFormat::Elf,
+                    "S390xGOTRel32Dbl is only supported for ELF"
+                );
+                RelocationFlags::Elf {
+                    r_type: object::elf::R_390_GOTENT,
+                }
+            }
             Reloc::S390xTlsGd64 => {
                 assert_eq!(
                     self.object.format(),

@@ -76,7 +76,7 @@ pub struct Component {
     ///
     /// Note that each name is given an `ImportIndex` here for the next map to
     /// refer back to.
-    pub import_types: PrimaryMap<ImportIndex, (String, ComponentExtern)>,
+    pub import_types: TryPrimaryMap<ImportIndex, (TryString, ComponentExtern)>,
 
     /// A list of "flattened" imports that are used by this instance.
     ///
@@ -104,7 +104,7 @@ pub struct Component {
     // strings could otherwise be globally intern'd via some other mechanism to
     // avoid `Linker`-specific intern-ing plus intern-ing here. Unsure what the
     // best route is or whether such an optimization is even necessary here.
-    pub imports: PrimaryMap<RuntimeImportIndex, (ImportIndex, Vec<String>)>,
+    pub imports: TryPrimaryMap<RuntimeImportIndex, (ImportIndex, TryVec<TryString>)>,
 
     /// This component's own root exports from the component itself.
     pub exports: NameMap<TryString, (ExportIndex, ComponentExternData)>,
@@ -113,7 +113,7 @@ pub struct Component {
     ///
     /// This is indexed by `ExportIndex` for fast lookup and `Export::Instance`
     /// will refer back into this list.
-    pub export_items: PrimaryMap<ExportIndex, Export>,
+    pub export_items: TryPrimaryMap<ExportIndex, Export>,
 
     /// Initializers that must be processed when instantiating this component.
     ///
@@ -124,7 +124,7 @@ pub struct Component {
     /// have instantiations, for example, in addition to entries which
     /// initialize `VMComponentContext` fields with previously instantiated
     /// instances.
-    pub initializers: Vec<GlobalInitializer>,
+    pub initializers: TryVec<GlobalInitializer>,
 
     /// The number of runtime instances (maximum `RuntimeInstanceIndex`) created
     /// when instantiating this component.
@@ -161,7 +161,7 @@ pub struct Component {
     pub num_runtime_post_returns: u32,
 
     /// WebAssembly type signature of all trampolines.
-    pub trampolines: PrimaryMap<TrampolineIndex, ModuleInternedTypeIndex>,
+    pub trampolines: TryPrimaryMap<TrampolineIndex, ModuleInternedTypeIndex>,
 
     /// A map from a `UnsafeIntrinsic::index()` to that intrinsic's
     /// module-interned type.
@@ -191,18 +191,19 @@ pub struct Component {
     /// imports array.
     ///
     /// This map is only as large as the number of imported resources.
-    pub imported_resources: PrimaryMap<ResourceIndex, RuntimeImportIndex>,
+    pub imported_resources: TryPrimaryMap<ResourceIndex, RuntimeImportIndex>,
 
     /// Metadata about which component instances defined each resource within
     /// this component.
     ///
     /// This is used to determine which set of instance flags are inspected when
     /// testing reentrance.
-    pub defined_resource_instances: PrimaryMap<DefinedResourceIndex, RuntimeComponentInstanceIndex>,
+    pub defined_resource_instances:
+        TryPrimaryMap<DefinedResourceIndex, RuntimeComponentInstanceIndex>,
 
     /// All canonical options used by this component. Stored as a table here
     /// from index-to-options so the options can be consulted at runtime.
-    pub options: PrimaryMap<OptionsIndex, CanonicalOptions>,
+    pub options: TryPrimaryMap<OptionsIndex, CanonicalOptions>,
 }
 
 impl Component {
@@ -221,6 +222,15 @@ impl Component {
     /// which includes all imports.
     pub fn resource_index(&self, idx: DefinedResourceIndex) -> ResourceIndex {
         ResourceIndex::from_u32(self.imported_resources.len() as u32 + idx.as_u32())
+    }
+
+    /// Returns the component instance which defines `idx`, or `None` if `idx`
+    /// is imported rather than defined within this component.
+    pub fn defined_resource_instance(
+        &self,
+        idx: ResourceIndex,
+    ) -> Option<RuntimeComponentInstanceIndex> {
+        Some(self.defined_resource_instances[self.defined_resource_index(idx)?])
     }
 }
 
@@ -359,7 +369,7 @@ pub enum InstantiateModule {
     /// order of imports required is statically known and can be pre-calculated
     /// to avoid string lookups related to names at runtime, represented by the
     /// flat list of arguments here.
-    Static(StaticModuleIndex, Box<[CoreDef]>),
+    Static(StaticModuleIndex, TryVec<CoreDef>),
 
     /// An imported module is being instantiated.
     ///
@@ -368,7 +378,7 @@ pub enum InstantiateModule {
     /// runtime.
     Import(
         RuntimeImportIndex,
-        IndexMap<String, IndexMap<String, CoreDef>>,
+        TryIndexMap<TryString, TryIndexMap<TryString, CoreDef>>,
     ),
 }
 
@@ -379,7 +389,7 @@ pub enum InstantiateModule {
 /// during compile time of the component itself. References to core wasm items
 /// are "compiled" to either referring to a previous instance or to some sort of
 /// lowered host import.
-#[derive(Debug, Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub enum CoreDef {
     /// This item refers to an export of a previously instantiated core wasm
     /// instance.
@@ -392,6 +402,17 @@ pub enum CoreDef {
     Trampoline(TrampolineIndex),
     /// An intrinsic for compile-time builtins.
     UnsafeIntrinsic(UnsafeIntrinsic),
+}
+
+impl TryClone for CoreDef {
+    fn try_clone(&self) -> Result<Self, OutOfMemory> {
+        Ok(match self {
+            CoreDef::Export(e) => CoreDef::Export(e.try_clone()?),
+            CoreDef::InstanceFlags(i) => CoreDef::InstanceFlags(*i),
+            CoreDef::Trampoline(i) => CoreDef::Trampoline(*i),
+            CoreDef::UnsafeIntrinsic(i) => CoreDef::UnsafeIntrinsic(*i),
+        })
+    }
 }
 
 impl<T> From<CoreExport<T>> for CoreDef
@@ -408,7 +429,7 @@ where
 /// Note that the `T` here is the index type for exports which can be
 /// identified by index. The `T` is monomorphized with types like
 /// [`EntityIndex`] or [`FuncIndex`].
-#[derive(Debug, Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub struct CoreExport<T> {
     /// The instance that this item is located within.
     ///
@@ -419,6 +440,15 @@ pub struct CoreExport<T> {
 
     /// The item that this export is referencing, either by name or by index.
     pub item: ExportItem<T>,
+}
+
+impl<T: TryClone> TryClone for CoreExport<T> {
+    fn try_clone(&self) -> Result<Self, OutOfMemory> {
+        Ok(CoreExport {
+            instance: self.instance,
+            item: self.item.try_clone()?,
+        })
+    }
 }
 
 impl<T> CoreExport<T> {
@@ -436,7 +466,7 @@ impl<T> CoreExport<T> {
 }
 
 /// An index at which to find an item within a runtime instance.
-#[derive(Debug, Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub enum ExportItem<T> {
     /// An exact index that the target can be found at.
     ///
@@ -451,7 +481,16 @@ pub enum ExportItem<T> {
     ///
     /// This is used for instantiations of imported modules, for example, since
     /// the precise shape of the module is not known.
-    Name(String),
+    Name(TryString),
+}
+
+impl<T: TryClone> TryClone for ExportItem<T> {
+    fn try_clone(&self) -> Result<Self, OutOfMemory> {
+        Ok(match self {
+            ExportItem::Index(i) => ExportItem::Index(i.try_clone()?),
+            ExportItem::Name(name) => ExportItem::Name(name.try_clone()?),
+        })
+    }
 }
 
 /// Possible exports from a component.
@@ -531,10 +570,6 @@ pub struct CanonicalOptions {
     /// Whether to use the async ABI for lifting or lowering.
     pub async_: bool,
 
-    /// Whether or not this function can consume a task cancellation
-    /// notification.
-    pub cancellable: bool,
-
     /// The core function type that is being lifted from / lowered to.
     pub core_type: ModuleInternedTypeIndex,
 
@@ -598,6 +633,12 @@ pub enum Transcode {
 }
 
 impl Transcode {
+    /// The bit that the `Utf16ToCompactProbablyUtf16` host libcall sets in its
+    /// returned length to indicate utf16. The libcall's trampoline moves it to
+    /// the high bit of the destination memory's pointer width, which is the
+    /// guest-visible `latin1+utf16` tag.
+    pub const UTF16_TO_COMPACT_PROBABLY_UTF16_TAG: u32 = 1 << 31;
+
     /// Get this transcoding's symbol fragment.
     pub fn symbol_fragment(&self) -> &'static str {
         match self {
@@ -1039,6 +1080,14 @@ pub enum Trampoline {
     /// Same as `ResourceTransferOwn` but for borrows.
     ResourceTransferBorrow,
 
+    /// Same as `ResourceTransferBorrow` but for a destination instance which
+    /// owns the resource and so receives its representation directly, meaning
+    /// no destination table is consulted.
+    ResourceTransferBorrowToOwner {
+        /// The resource table the borrow is transferred out of.
+        ty: TypeResourceTableIndex,
+    },
+
     /// An intrinsic used by FACT-generated modules to prepare a call involving
     /// an async-lowered import and/or an async-lifted export.
     PrepareCall {
@@ -1048,21 +1097,17 @@ pub enum Trampoline {
         memory: Option<RuntimeMemoryIndex>,
     },
 
-    /// An intrinsic used by FACT-generated modules to start a call involving a
-    /// sync-lowered import and async-lifted export.
-    SyncStartCall {
-        /// The callee's callback function, if any.
-        callback: Option<RuntimeCallbackIndex>,
-    },
-
-    /// An intrinsic used by FACT-generated modules to start a call involving
-    /// an async-lowered import function.
+    /// An intrinsic used by FACT-generated modules to start a call previously
+    /// set up with `PrepareCall`.
     ///
-    /// Note that `AsyncPrepareCall` and `AsyncStartCall` could theoretically be
-    /// combined into a single `AsyncCall` intrinsic, but we separate them to
-    /// allow the FACT-generated module to optionally call the callee directly
-    /// without an intermediate host stack frame.
-    AsyncStartCall {
+    /// This is used for calls where something async is involved, for example an
+    /// async function type, an async lift, or an async lower.
+    ///
+    /// Note that `PrepareCall` and `StartCall` could theoretically be combined
+    /// into a single intrinsic, but we separate them to allow the
+    /// FACT-generated module to optionally call the callee directly without an
+    /// intermediate host stack frame.
+    StartCall {
         /// The callee's callback, if any.
         callback: Option<RuntimeCallbackIndex>,
         /// The callee's post-return function, if any.
@@ -1097,6 +1142,10 @@ pub enum Trampoline {
     /// code.
     Trap(Trap),
 
+    /// An intrinsic used by FACT-generated modules to get the store's hostcall
+    /// fuel, which limits how many bytes of strings the host copies.
+    HostcallFuel,
+
     /// An intrinsic used by FACT-generated modules to push a task onto the
     /// stack for a sync-to-sync, guest-to-guest call.
     EnterSyncCall,
@@ -1114,8 +1163,9 @@ pub enum Trampoline {
     ThreadNewIndirect {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// The type index for the start function of the thread.
-        start_func_ty_idx: ComponentTypeIndex,
+        /// The core function type that the thread's start function must have,
+        /// as declared by the `thread.new-indirect` built-in.
+        start_func_ty_idx: ModuleInternedTypeIndex,
         /// The index of the table that stores the start function.
         start_func_table_idx: RuntimeTableIndex,
     },
@@ -1131,9 +1181,6 @@ pub enum Trampoline {
     ThreadSuspend {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// If `true`, indicates the caller instance may receive notification
-        /// of task cancellation.
-        cancellable: bool,
     },
 
     /// A `thread.yield` intrinsic, which yields control to the host so that other
@@ -1141,9 +1188,6 @@ pub enum Trampoline {
     ThreadYield {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// If `true`, indicates the caller instance may receive notification
-        /// of task cancellation.
-        cancellable: bool,
     },
 
     /// Intrinsic used to implement the `thread.suspend-then-resume` component
@@ -1151,9 +1195,6 @@ pub enum Trampoline {
     ThreadSuspendThenResume {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// If `true`, indicates the caller instance may receive notification
-        /// of task cancellation.
-        cancellable: bool,
     },
 
     /// Intrinsic used to implement the `thread.yield-then-resume` component
@@ -1161,9 +1202,6 @@ pub enum Trampoline {
     ThreadYieldThenResume {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// If `true`, indicates the caller instance may receive notification
-        /// of task cancellation.
-        cancellable: bool,
     },
 
     /// Intrinsic used to implement the `thread.suspend-then-promote` component
@@ -1171,9 +1209,6 @@ pub enum Trampoline {
     ThreadSuspendThenPromote {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// If `true`, indicates the caller instance may receive notification
-        /// of task cancellation.
-        cancellable: bool,
     },
 
     /// Intrinsic used to implement the `thread.yield-then-promote` component
@@ -1181,9 +1216,6 @@ pub enum Trampoline {
     ThreadYieldThenPromote {
         /// The specific component instance which is calling the intrinsic.
         instance: RuntimeComponentInstanceIndex,
-        /// If `true`, indicates the caller instance may receive notification
-        /// of task cancellation.
-        cancellable: bool,
     },
 }
 
@@ -1237,13 +1269,19 @@ impl Trampoline {
             ErrorContextDrop { .. } => format!("error-context-drop"),
             ResourceTransferOwn => format!("component-resource-transfer-own"),
             ResourceTransferBorrow => format!("component-resource-transfer-borrow"),
+            ResourceTransferBorrowToOwner { ty } => {
+                format!(
+                    "component-resource-transfer-borrow-to-owner-{}",
+                    ty.as_u32()
+                )
+            }
             PrepareCall { .. } => format!("component-prepare-call"),
-            SyncStartCall { .. } => format!("component-sync-start-call"),
-            AsyncStartCall { .. } => format!("component-async-start-call"),
+            StartCall { .. } => format!("component-start-call"),
             FutureTransfer => format!("future-transfer"),
             StreamTransfer => format!("stream-transfer"),
             ErrorContextTransfer => format!("error-context-transfer"),
             Trap(trap) => format!("trap-{}", *trap as u8),
+            HostcallFuel => format!("hostcall-fuel"),
             EnterSyncCall => format!("enter-sync-call"),
             ExitSyncCall => format!("exit-sync-call"),
             ThreadIndex { .. } => format!("thread-index"),

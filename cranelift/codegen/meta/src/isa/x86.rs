@@ -95,6 +95,15 @@ pub(crate) fn define() -> TargetIsa {
         "AVX512VNNI: CPUID.07H:ECX.AVX512_VNNI[bit 11]",
         false,
     );
+    // Registered so `target x86_64 has_apx` parses; not yet referenced by any
+    // preset because no shipping microarchitecture ships APX today. Drop the
+    // leading underscore once a preset needs it.
+    let _has_apx = settings.add_bool(
+        "has_apx",
+        "Has support for APX.",
+        "APX_F: CPUID.(EAX=07H,ECX=1H):EDX.APX_F[bit 21]",
+        false,
+    );
     let has_popcnt = settings.add_bool(
         "has_popcnt",
         "Has support for POPCNT.",
@@ -428,7 +437,7 @@ pub(crate) fn define() -> TargetIsa {
     let x86_64_v3 = settings.add_preset(
         "x86-64-v3",
         "Generic x86-64 (V3) microarchitecture.",
-        preset!(x86_64_v2 && has_bmi1 && has_bmi2 && has_fma && has_lzcnt && has_avx2),
+        preset!(x86_64_v2 && has_bmi1 && has_bmi2 && has_fma && has_lzcnt && has_avx && has_avx2),
     );
     settings.add_preset(
         "x86-64-v4",

@@ -1,9 +1,9 @@
 use crate::error::OutOfMemory;
 use crate::prelude::*;
 use crate::runtime::vm::{
-    self, InterpreterRef, SendSyncPtr, StoreBox, VMArrayCallHostFuncContext,
+    self, InterpreterRef, SendSyncPtr, StoreBox, UncaughtException, VMArrayCallHostFuncContext,
     VMCommonStackInformation, VMContext, VMFuncRef, VMFunctionImport, VMOpaqueContext,
-    VMStoreContext,
+    VMStoreContext, VmPtr,
 };
 use crate::store::{Asyncness, AutoAssertNoGc, InstanceId, StoreId, StoreOpaque};
 use crate::type_registry::RegisteredType;
@@ -878,7 +878,7 @@ impl Func {
     /// Note that this is a somewhat expensive method since it requires taking a
     /// lock as well as cloning a type.
     pub(crate) fn load_ty(&self, store: &StoreOpaque) -> FuncType {
-        FuncType::from_shared_type_index(store.engine(), self.type_index(store))
+        FuncType::from_shared_type_index(store.engine(), self.type_index(store)).unwrap()
     }
 
     /// Does this function match the given type?
@@ -926,6 +926,12 @@ impl Func {
     /// This function will return `Ok(())` if execution completed without a trap
     /// or error of any kind. In this situation the results will be written to
     /// the provided `results` array.
+    ///
+    /// GC references in `params` must be rooted (see [`Val::ensure_rooted`]).
+    /// GC references in `results` are written as unrooted references
+    /// ([`MaybeRooted::Unrooted`](crate::MaybeRooted::Unrooted)), valid until
+    /// the store's GC heap next changes; root them, all at once, with
+    /// [`Val::ensure_all_rooted`] to keep them for longer.
     ///
     /// # Errors
     ///
@@ -1020,17 +1026,25 @@ impl Func {
 
         // SAFETY: the safety of this function call is the same as the contract
         // of this function.
-        unsafe { Self::call_unchecked_raw(&mut store, func_ref, params_and_returns) }
+        unsafe {
+            Self::call_unchecked_raw(
+                &mut store,
+                func_ref,
+                params_and_returns,
+                UncaughtException::Propagate,
+            )
+        }
     }
 
     pub(crate) unsafe fn call_unchecked_raw<T>(
         store: &mut StoreContextMut<'_, T>,
         func_ref: NonNull<VMFuncRef>,
         params_and_returns: NonNull<[ValRaw]>,
+        uncaught_exception: UncaughtException,
     ) -> Result<()> {
         // SAFETY: the safety of this function call is the same as the contract
         // of this function.
-        invoke_wasm_and_catch_traps(store, |caller, vm| unsafe {
+        invoke_wasm_and_catch_traps(store, uncaught_exception, |caller, vm| unsafe {
             VMFuncRef::array_call(func_ref, vm, caller, params_and_returns)
         })
     }
@@ -1074,11 +1088,11 @@ impl Func {
     /// The returned value is only valid for as long as the store is alive.
     /// This value is safe to pass to [`Func::from_raw`] so long as the same
     /// `store` is provided.
-    pub fn to_raw(&self, mut store: impl AsContextMut) -> *mut c_void {
-        self.to_raw_(store.as_context_mut().0)
+    pub fn to_raw(&self, store: impl AsContext) -> *mut c_void {
+        self.to_raw_(store.as_context().0)
     }
 
-    pub(crate) fn to_raw_(&self, store: &mut StoreOpaque) -> *mut c_void {
+    pub(crate) fn to_raw_(&self, store: &StoreOpaque) -> *mut c_void {
         self.vm_func_ref(store).as_ptr().cast()
     }
 
@@ -1159,6 +1173,7 @@ impl Func {
         }
 
         for (ty, arg) in ty.params().zip(params) {
+            arg.validate_rooted().context("unrooted argument")?;
             arg.ensure_matches_ty(store.0, &ty)
                 .context("argument type mismatch")?;
             if !arg.comes_from_same_store(store.0) {
@@ -1199,9 +1214,12 @@ impl Func {
             )?;
         }
 
+        // Read the results as unrooted references, so that the caller can
+        // choose whether and how to root them. Nothing below may change the GC
+        // heap, since that would invalidate them.
         for ((i, slot), val) in results.iter_mut().enumerate().zip(&values_vec) {
             let ty = ty.results().nth(i).unwrap();
-            *slot = unsafe { Val::from_raw(&mut *store, *val, ty) };
+            *slot = unsafe { Val::from_raw_unrooted_(store.0, *val, &ty)? };
         }
         values_vec.truncate(0);
         store.0.save_wasm_val_raw_storage(values_vec);
@@ -1458,8 +1476,16 @@ impl Func {
 /// can pass to the called wasm function, if desired.
 pub(crate) fn invoke_wasm_and_catch_traps<T>(
     store: &mut StoreContextMut<'_, T>,
+    uncaught_exception: crate::runtime::vm::UncaughtException,
     closure: impl FnMut(NonNull<VMContext>, Option<InterpreterRef<'_>>) -> bool,
 ) -> Result<()> {
+    // A store containing components is poisoned once anything in it traps, and
+    // no wasm may run in it afterwards.
+    #[cfg(feature = "component-model")]
+    if !store.0.may_enter() {
+        return Err(crate::Trap::CannotEnterComponent.into());
+    }
+
     // The `enter_wasm` call below will reset the store context's
     // `stack_chain` to a new `InitialStack`, pointing to the
     // stack-allocated `initial_stack_csi`.
@@ -1474,8 +1500,12 @@ pub(crate) fn invoke_wasm_and_catch_traps<T>(
         // `previous_runtime_state` implicitly dropped here
         return Err(trap);
     }
-    let result = crate::runtime::vm::catch_traps(store, &mut previous_runtime_state, closure);
-    #[cfg(feature = "component-model")]
+    let result = crate::runtime::vm::catch_traps(
+        store,
+        &mut previous_runtime_state,
+        uncaught_exception,
+        closure,
+    );
     if result.is_err() {
         store.0.set_trapped();
     }
@@ -1522,25 +1552,10 @@ impl EntryStoreContext {
     ) -> Self {
         let stack_limit;
 
-        // If this is a recursive call, e.g. our stack limit is already set, then
-        // we may be able to skip this function.
-        //
-        // For synchronous stores there's nothing else to do because all wasm calls
-        // happen synchronously and on the same stack. This means that the previous
-        // stack limit will suffice for the next recursive call.
-        //
-        // For asynchronous stores then each call happens on a separate native
-        // stack. This means that the previous stack limit is no longer relevant
-        // because we're on a separate stack.
-        if unsafe { *store.0.vm_store_context().stack_limit.get() } != usize::MAX
-            && !store.0.can_block()
-        {
-            stack_limit = None;
-        }
         // Ignore this stack pointer business on miri since we can't execute wasm
         // anyway and the concept of a stack pointer on miri is a bit nebulous
         // regardless.
-        else if cfg!(miri) {
+        if cfg!(miri) {
             stack_limit = None;
         } else {
             // When Cranelift has support for the host then we might be running native
@@ -1577,32 +1592,55 @@ impl EntryStoreContext {
             // golly it'll get nigh-infinite stack in which case the limit is 0.
             let wasm_stack_limit =
                 stack_pointer.saturating_sub(store.engine().config().max_wasm_stack);
-            let prev_stack = unsafe {
-                mem::replace(
-                    &mut *store.0.vm_store_context().stack_limit.get(),
-                    wasm_stack_limit,
-                )
-            };
-            stack_limit = Some(prev_stack);
+            let limit = store.0.vm_store_context().stack_limit.get();
+            let prev_stack = unsafe { *limit };
+
+            // If this is a recursive call, e.g. our stack limit is already set,
+            // then we may be able to keep the previous limit.
+            //
+            // Synchronous recursive calls typically happen on the same native
+            // stack, in which case the previous limit still applies.
+            //
+            // However, a host function _may_ re-enter wasm on a different stack
+            // (by sending the `Store` to another thread, or using
+            // `stacker::maybe_grow`). If the limit we've just computed is above
+            // the previous one, then we've reentered on a stack at a higher
+            // address. So we only keep the existing limit if we're in a
+            // synchronous call _and_ the limit computed from our current sp is
+            // below the previous one. If we've reentered on a stack at a lower
+            // address then we might overflow early, but that's safe.
+            if prev_stack != usize::MAX && wasm_stack_limit <= prev_stack && !store.0.can_block() {
+                stack_limit = None;
+            } else {
+                unsafe { *limit = wasm_stack_limit };
+                stack_limit = Some(prev_stack);
+            }
         }
 
         unsafe {
             let vm_store_context = store.0.vm_store_context();
+            let initial_stack_information = VmPtr::from(
+                NonNull::new(initial_stack_information)
+                    .expect("expected non-null stack information"),
+            );
             let new_stack_chain = VMStackChain::InitialStack(initial_stack_information);
             let stack_chain =
                 mem::replace(&mut *vm_store_context.stack_chain.get(), new_stack_chain);
 
+            // Zero these out, rather than leave the previous activation's
+            // values behind, so that if we call into a host function callee
+            // (which never runs an entry trampoline to overwrite them) and it
+            // walks the stack, we don't see these values both while walking
+            // activations and in the saved state.
+            let take = |field: &core::cell::UnsafeCell<usize>| mem::replace(&mut *field.get(), 0);
+
             Self {
                 stack_limit,
-                last_wasm_exit_pc: *(*vm_store_context).last_wasm_exit_pc.get(),
-                last_wasm_exit_trampoline_fp: *(*vm_store_context)
-                    .last_wasm_exit_trampoline_fp
-                    .get(),
-                last_wasm_entry_fp: *(*vm_store_context).last_wasm_entry_fp.get(),
-                last_wasm_entry_sp: *(*vm_store_context).last_wasm_entry_sp.get(),
-                last_wasm_entry_trap_handler: *(*vm_store_context)
-                    .last_wasm_entry_trap_handler
-                    .get(),
+                last_wasm_exit_pc: take(&vm_store_context.last_wasm_exit_pc),
+                last_wasm_exit_trampoline_fp: take(&vm_store_context.last_wasm_exit_trampoline_fp),
+                last_wasm_entry_fp: take(&vm_store_context.last_wasm_entry_fp),
+                last_wasm_entry_sp: take(&vm_store_context.last_wasm_entry_sp),
+                last_wasm_entry_trap_handler: take(&vm_store_context.last_wasm_entry_trap_handler),
                 stack_chain,
                 vm_store_context,
             }
@@ -1942,7 +1980,12 @@ pub unsafe trait WasmTyList {
     // This function is unsafe as it's up to the caller to ensure that `values` are
     // valid for this given type.
     #[doc(hidden)]
-    unsafe fn load(store: &mut AutoAssertNoGc<'_>, values: &mut [MaybeUninit<ValRaw>]) -> Self;
+    unsafe fn load(
+        store: &mut AutoAssertNoGc<'_>,
+        values: &mut [MaybeUninit<ValRaw>],
+    ) -> Result<Self>
+    where
+        Self: Sized;
 
     #[doc(hidden)]
     fn may_gc() -> bool;
@@ -1959,18 +2002,18 @@ macro_rules! impl_wasm_ty_list {
                 IntoIterator::into_iter([$($args::valtype(),)*])
             }
 
-            unsafe fn load(_store: &mut AutoAssertNoGc<'_>, _values: &mut [MaybeUninit<ValRaw>]) -> Self {
+            unsafe fn load(_store: &mut AutoAssertNoGc<'_>, _values: &mut [MaybeUninit<ValRaw>]) -> Result<Self> {
                 let mut _cur = 0;
-                ($({
+                Ok(($({
                     debug_assert!(_cur < _values.len());
                     // SAFETY: this function's own contract means that `_values`
                     // is appropriately sized/typed for the internal loads.
                     unsafe {
                         let ptr = _values.get_unchecked(_cur).assume_init_ref();
                         _cur += 1;
-                        $args::load(_store, ptr)
+                        $args::load(_store, ptr)?
                     }
-                },)*)
+                },)*))
             }
 
             fn may_gc() -> bool {
@@ -2544,7 +2587,7 @@ impl HostFunc {
 
         let mut store = AutoAssertNoGc::new(store);
         for (i, ty) in ty.params().enumerate() {
-            val_vec.push(unsafe { Val::_from_raw(&mut store, params[i].assume_init(), &ty) })?;
+            val_vec.push(unsafe { Val::_from_raw(&mut store, params[i].assume_init(), &ty)? })?;
         }
 
         val_vec.try_extend((0..ty.results().len()).map(|_| Val::null_func_ref()))?;
@@ -2565,6 +2608,8 @@ impl HostFunc {
         // values, and we need to catch that here.
         let results = &args_then_results[ty.params().len()..];
         for (i, (ret, ty)) in results.iter().zip(ty.results()).enumerate() {
+            ret.validate_rooted()
+                .context("function attempted to return an unrooted value")?;
             ret.ensure_matches_ty(store.0, &ty)
                 .context("function attempted to return an incompatible value")?;
             storage[i].write(ret.to_raw(store.as_context_mut())?);
@@ -2592,7 +2637,7 @@ impl HostFunc {
         let ctx = Self::vmctx_sync(engine, ty, move |mut caller, args| {
             // SAFETY: `args` matching `ty` is provided by `HostFunc` and
             // wasmtime's ambient correctness.
-            let params = unsafe { Self::load_typed_params(caller.store.0, args) };
+            let params = unsafe { Self::load_typed_params(caller.store.0, args)? };
             let ret = func(caller.sub_caller(), params).into_fallible();
             // SAFETY: `args` matching `ty` is provided by `HostFunc` and
             // wasmtime's ambient correctness.
@@ -2621,7 +2666,7 @@ impl HostFunc {
             Box::new(async move {
                 // SAFETY: `args` matching `ty` is provided by `HostFunc` and
                 // wasmtime's ambient correctness.
-                let params = unsafe { Self::load_typed_params(caller.store.0, args) };
+                let params = unsafe { Self::load_typed_params(caller.store.0, args)? };
                 let ret = core::pin::Pin::from(func(caller.sub_caller(), params)).await;
                 // SAFETY: `args` matching `ty` is provided by `HostFunc` and
                 // wasmtime's ambient correctness.
@@ -2636,7 +2681,10 @@ impl HostFunc {
     /// # Safety
     ///
     /// Requires that `params` matches the parameters loaded by `P`.
-    unsafe fn load_typed_params<P>(store: &mut StoreOpaque, params: &mut [MaybeUninit<ValRaw>]) -> P
+    unsafe fn load_typed_params<P>(
+        store: &mut StoreOpaque,
+        params: &mut [MaybeUninit<ValRaw>],
+    ) -> Result<P>
     where
         P: WasmTyList,
     {
@@ -2751,10 +2799,6 @@ impl HostFunc {
     unsafe fn into_func(self, store: &mut StoreOpaque) -> Result<Func, OutOfMemory> {
         self.validate_store(store);
 
-        // This function could be called by a guest at any time, and it requires
-        // fibers, so the store now required async entrypoints.
-        store.set_async_required(self.asyncness);
-
         let (funcrefs, modules) = store.func_refs_and_modules();
         let funcref = funcrefs.push_box_host(try_new::<Box<_>>(self)?, modules)?;
         // SAFETY: this funcref was just pushed within `store`, so it's safe to
@@ -2771,6 +2815,10 @@ impl HostFunc {
             Engine::same(&self.engine, store.engine()),
             "cannot use a store with a different engine than a linker was created with",
         );
+
+        // This function could be called by a guest at any time, and it requires
+        // fibers, so the store now required async entrypoints.
+        store.set_async_required(self.asyncness);
     }
 
     pub(crate) fn engine(&self) -> &Engine {

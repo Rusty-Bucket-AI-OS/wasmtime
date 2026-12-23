@@ -29,8 +29,8 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 use std::time::Instant;
-use tokio::sync::Notify;
-use wasmtime::component::{Accessor, GuestTaskId, Resource, TypedFuncCallConcurrent};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use wasmtime::component::{Accessor, Resource, TaskGroupId, TypedFuncCallConcurrent};
 #[cfg(feature = "p2")]
 use wasmtime::error::Context as _;
 use wasmtime::{AsContextMut, Result, Store, StoreContextMut, format_err};
@@ -78,10 +78,18 @@ pub enum Proxy {
     P3(p3::bindings::Service),
 }
 
+const QUEUE_CAPACITY: usize = 32;
+
 /// Async MPMC channel where each item is delivered to at most one consumer.
+///
+/// The size of the internal queue is bounded to avoid high memory consumption
+/// situations, and this is managed with a tokio Semaphore at this time. Each
+/// item in the `queue` below carries its own permit which is restored to the
+/// semaphore upon drop.
 struct Queue<T> {
-    queue: Mutex<VecDeque<T>>,
+    queue: Mutex<VecDeque<(T, OwnedSemaphorePermit)>>,
     notify_push: Notify,
+    capacity: Arc<Semaphore>,
 }
 
 impl<T> Default for Queue<T> {
@@ -89,6 +97,7 @@ impl<T> Default for Queue<T> {
         Self {
             queue: Default::default(),
             notify_push: Default::default(),
+            capacity: Arc::new(Semaphore::new(QUEUE_CAPACITY)),
         }
     }
 }
@@ -99,7 +108,8 @@ impl<T> Queue<T> {
     }
 
     fn try_pop(&self) -> Option<T> {
-        self.queue.lock().unwrap().pop_front()
+        let (item, _permit) = self.queue.lock().unwrap().pop_front()?;
+        Some(item)
     }
 
     async fn pop(&self) -> T {
@@ -184,8 +194,9 @@ pub trait WorkerState: 'static + Send + Sync {
     /// Notification that a request has been accepted by the worker.
     ///
     /// This method can be used to record anything within `store`, if necessary.
-    /// The `task` corresponding to the component-model-level async task about
-    /// to be created is additionally passed here.
+    /// If the `task-group-hook` feature is enabled, the task group
+    /// corresponding to the component-model-level async task about to be
+    /// created is additionally passed here.
     ///
     /// If the future returned by this function resolves before the guest has
     /// produced a response, the request will be considered "expired" and the
@@ -217,7 +228,7 @@ pub trait WorkerState: 'static + Send + Sync {
         &self,
         store: StoreContextMut<'_, Self::StoreData>,
         data: Self::RequestData,
-        task: GuestTaskId,
+        task_group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + 'static + Send + Sync>>;
 
     /// Dispose of the store belonging to the now-exited worker.
@@ -229,6 +240,12 @@ pub trait WorkerState: 'static + Send + Sync {
     /// If the store is being dropped due to an error (e.g. a guest trap or a
     /// host panic) `result` will be `Err(_)`; otherwise it will be `Ok(())`.
     fn drop(&self, store: Store<Self::StoreData>, result: Result<(), wasmtime::Error>);
+
+    /// Poll the specified future representing the event loop for the store to
+    /// which the worker belongs.
+    fn poll<T>(&self, future: Pin<&mut impl Future<Output = T>>, cx: &mut Context) -> Poll<T> {
+        future.poll(cx)
+    }
 }
 
 /// Represents the combination of a store and instance with which to handle
@@ -387,7 +404,7 @@ where
                     // In this case, the worker was spawned to handle any queued
                     // requests.  Since we can't handle those requests, we send
                     // them all an instantiation error.
-                    for (request_data, request, tx) in mem::take(
+                    for ((request_data, request, tx), _permit) in mem::take(
                         self.handler
                             .0
                             .request_queue
@@ -508,7 +525,7 @@ where
                             let expiration = dropper.state.on_request_start(
                                 store.as_context_mut(),
                                 request_data,
-                                prepared.task(),
+                                prepared.group(),
                             );
                             Ok((prepared, expiration))
                         }
@@ -537,13 +554,13 @@ where
             // `poll_fn` closure.
             let mut futures = pin!(futures);
             let handler = self.handler.clone();
-            let mut incoming_requests = pin!(futures::stream::unfold(
-                &handler.0.request_queue,
-                |queue| async move {
+            let new_incoming_requests = || {
+                futures::stream::unfold(&handler.0.request_queue, |queue| async move {
                     let pair = queue.pop().await;
                     Some((pair, queue))
-                }
-            ));
+                })
+            };
+            let mut incoming_requests = pin!(new_incoming_requests());
             let func = match proxy {
                 #[cfg(feature = "p3")]
                 Proxy::P3(guest) => *guest.wasi_http_handler().func_handle().func(),
@@ -629,11 +646,17 @@ where
                     // deduction above, then try to accept a new task. If that's
                     // successful then push it into `futures` and turn this loop
                     // again to see where we're at next time around.
-                    if self.available
-                        && let Poll::Ready(Some(req)) = incoming_requests.as_mut().poll_next(cx)
-                    {
-                        accept_request(req, &mut futures, &mut start_times, &mut reuse_count);
-                        continue;
+                    //
+                    // Otherwise though make sure that we cancel any pending
+                    // attempt to get a new request because were we to receive
+                    // it we'd not be ready to actually process it.
+                    if self.available {
+                        if let Poll::Ready(Some(req)) = incoming_requests.as_mut().poll_next(cx) {
+                            accept_request(req, &mut futures, &mut start_times, &mut reuse_count);
+                            continue;
+                        }
+                    } else {
+                        incoming_requests.set(new_incoming_requests());
                     }
 
                     // If, at this point, we still have some requests that are
@@ -695,7 +718,7 @@ where
             );
 
             future::poll_fn(|cx| {
-                let poll = future.as_mut().poll(cx);
+                let poll = dropper.state.poll(future.as_mut(), cx);
                 if poll.is_pending() {
                     // If the future returns `Pending`, that's either because it's
                     // idle (in which case it can definitely accept a new request) or
@@ -730,7 +753,7 @@ where
                     // before, poll the future one more time so it can ask for
                     // another request if appropriate.
                     if !accept_concurrent.swap(true, Relaxed) {
-                        return future.as_mut().poll(cx);
+                        return dropper.state.poll(future.as_mut(), cx);
                     }
                 }
 
@@ -861,6 +884,9 @@ where
     /// - [`ExpirationError`] if the request expired before it produced a
     /// response.  See [`WorkerState::on_request_start`] for details.
     ///
+    /// - [`ErrorResponse`](crate::ErrorResponse) if the request could not be
+    /// converted into a guest request.
+    ///
     /// - [`TrapOrPanicError`] if the worker responsible for handling the
     /// request trapped or panicked before it produced a response.  This may be
     /// used when a trap occurs but cannot be traced to a specific request,
@@ -888,6 +914,11 @@ where
         data: <S::WorkerState as WorkerState>::RequestData,
         request: Request,
     ) -> Result<Response, wasmtime::Error> {
+        // Reject an invalid request target before queuing the request to avoid
+        // going too much further. This is then redone once it hits a worker,
+        // but it's a pretty minor amount of work.
+        get_request_target(&request)?;
+
         let (tx, rx) = oneshot::channel();
         let req = (data, request, tx);
         if self.0.worker_count.load(Relaxed) == 0 {
@@ -897,8 +928,15 @@ where
             // about 15%.
             self.start_worker(Some(req));
         } else {
+            let permit = self
+                .0
+                .request_queue
+                .capacity
+                .clone()
+                .acquire_owned()
+                .await?;
             let mut queue = self.0.request_queue.queue.lock().unwrap();
-            queue.push_back(req);
+            queue.push_back((req, permit));
 
             // Start a new worker to handle the request if the last worker just
             // went unavailable.  See also `Worker::set_available` for what
@@ -919,7 +957,7 @@ where
             // instantiation error, we'll give the request back to the caller in
             // an `Err(_)`, allowing the application to decide what to do next.
             if self.0.worker_count.load(Relaxed) == 0 {
-                let req = queue.pop_back().unwrap();
+                let (req, _permit) = queue.pop_back().unwrap();
                 drop(queue);
                 self.start_worker(Some(req));
             } else {
@@ -948,7 +986,7 @@ where
 }
 
 /// Representation of a "prepared" call for a guest, used to extract the
-/// `GuestTaskId` before actually executing any handlers.
+/// `TaskGroupId` before actually executing any handlers.
 ///
 /// Right now this is a bit gross since it has to type out a bunch of types by
 /// hand.
@@ -982,6 +1020,80 @@ pub enum Prepared<'a, T: 'static> {
     },
 }
 
+/// A request authority is `uri-host [ ":" port ]`, without userinfo
+/// (RFC 3986 section 3.2, RFC 9110 section 7.2).
+fn validate_authority(authority: &http::uri::Authority) -> Result<()> {
+    if authority.as_str().contains('@') {
+        return Err(bad_request("HTTP request has an invalid authority"));
+    }
+    let host = authority.host();
+    if host.is_empty() {
+        return Err(bad_request("HTTP request has an invalid authority"));
+    }
+    // `Authority` stores the port as a string; a non-numeric or empty port
+    // parses as an authority with no port, so check the suffix directly.
+    let rest = &authority.as_str()[host.len()..];
+    if !rest.is_empty() && (!rest.starts_with(':') || rest[1..].parse::<u16>().is_err()) {
+        return Err(bad_request("HTTP request has an invalid authority"));
+    }
+    Ok(())
+}
+
+/// Determine the authority of the incoming request's target, validating `Host`
+/// (RFC 9112 section 3.2) and its relation to `:authority` (RFC 9113 section 8.3.1).
+fn get_request_target(request: &Request) -> Result<http::uri::Authority> {
+    use http::header::HOST;
+
+    let mut hosts = request.headers().get_all(HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(bad_request("HTTP request has multiple Host header fields"));
+    }
+    let host = match host {
+        Some(host) => {
+            let host = host
+                .to_str()
+                .map_err(|_| bad_request("HTTP request has a non-ASCII Host header value"))?;
+            let host = host
+                .parse::<http::uri::Authority>()
+                .map_err(|_| bad_request("HTTP request has an invalid Host header value"))?;
+            validate_authority(&host)?;
+            Some(host)
+        }
+        None => None,
+    };
+    let authority = request.uri().authority().cloned();
+    if let Some(authority) = &authority {
+        validate_authority(authority)?;
+    }
+    match (authority, host) {
+        (Some(authority), Some(host)) => {
+            // When both are present HTTP/2 requires them to agree; HTTP/1.1
+            // absolute-form instead ignores `Host` (RFC 9112 section 3.2.2).
+            if request.version() == http::Version::HTTP_2
+                && !authority.as_str().eq_ignore_ascii_case(host.as_str())
+            {
+                return Err(bad_request("HTTP request has an invalid Host header value"));
+            }
+            Ok(authority)
+        }
+        (Some(authority), None) => {
+            // HTTP/1.1 requires `Host` even for absolute-form; HTTP/2 does not.
+            if request.version() == http::Version::HTTP_2 {
+                Ok(authority)
+            } else {
+                Err(bad_request("HTTP request is missing a Host header field"))
+            }
+        }
+        (None, Some(host)) => Ok(host),
+        (None, None) => Err(bad_request("HTTP request is missing a Host header field")),
+    }
+}
+
+fn bad_request(message: &'static str) -> wasmtime::Error {
+    wasmtime::Error::msg(message).context(crate::ErrorResponse::new(http::StatusCode::BAD_REQUEST))
+}
+
 impl<'a, T: Send> Prepared<'a, T> {
     /// Creates a new prepared request.
     pub fn new(
@@ -994,10 +1106,41 @@ impl<'a, T: Send> Prepared<'a, T> {
         match proxy {
             #[cfg(feature = "p3")]
             Proxy::P3(guest) => {
-                let (request, body) = request.into_parts();
-                let request = http::Request::from_parts(request, body);
+                let authority = match get_request_target(&request) {
+                    Ok(authority) => authority,
+                    Err(e) => {
+                        // The request never reached the guest, so report the
+                        // failure through `tx` like the p2 path does.
+                        _ = tx.send(Err(e));
+                        wasmtime::bail!(
+                            "request was rejected before it could be turned into a guest request"
+                        );
+                    }
+                };
+
+                let (parts, body) = request.into_parts();
+                let http::request::Parts {
+                    method,
+                    uri,
+                    headers: request_headers,
+                    extensions,
+                    ..
+                } = parts;
+                let http::uri::Parts { path_and_query, .. } = uri.into_parts();
                 let hooks = view(store.data_mut()).hooks;
-                let (request, request_io_result) = p3::Request::from_http(hooks, request);
+                let headers = crate::FieldMap::new_immutable(hooks, request_headers);
+                // `serve` speaks plaintext HTTP, so that is the scheme of every
+                // request, whatever scheme its request target names (as in p2).
+                let (mut request, request_io_result) = p3::Request::new(
+                    method,
+                    Some(http::uri::Scheme::HTTP),
+                    Some(authority),
+                    path_and_query,
+                    headers,
+                    None,
+                    body,
+                );
+                request.extensions = extensions;
                 let request = view(store.data_mut()).table.push(request)?;
 
                 Ok(Prepared::P3 {
@@ -1013,14 +1156,37 @@ impl<'a, T: Send> Prepared<'a, T> {
             }
             #[cfg(feature = "p2")]
             Proxy::P2(guest) => {
+                // The p2 path builds its own copy of the request, so only the
+                // request-target checks of the helper are used here.
+                if let Err(e) = get_request_target(&request) {
+                    _ = tx.send(Err(e));
+                    wasmtime::bail!(
+                        "request was rejected before it could be turned into a guest request"
+                    );
+                }
+
                 // Here we wrap the sender in an `Arc<Mutex<Option<_>>>`, with one
                 // clone used in the `response-outparam` and the other used to send
                 // an error if the request expires or the handler returns without
                 // producing a response.
                 let tx = Arc::new(Mutex::new(Some(tx)));
 
-                let request =
-                    view(store.data_mut()).new_incoming_request(p2_types::Scheme::Http, request)?;
+                let request = match view(store.data_mut())
+                    .new_incoming_request(p2_types::Scheme::Http, request)
+                {
+                    Ok(request) => request,
+                    Err(e) => {
+                        // The request never reached the guest, so there is no
+                        // `response-outparam` to report the failure with, and
+                        // `tx` would otherwise be dropped along with the error.
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            _ = tx.send(Err(e));
+                        }
+                        wasmtime::bail!(
+                            "request was rejected before it could be turned into a guest request"
+                        );
+                    }
+                };
 
                 let out = view(store.data_mut()).new_response_outparam_from_callback({
                     let tx = tx.clone();
@@ -1043,12 +1209,12 @@ impl<'a, T: Send> Prepared<'a, T> {
         }
     }
 
-    fn task(&self) -> GuestTaskId {
+    fn group(&self) -> TaskGroupId {
         match self {
             #[cfg(feature = "p3")]
-            Prepared::P3 { call, .. } => call.task(),
+            Prepared::P3 { call, .. } => call.group(),
             #[cfg(feature = "p2")]
-            Prepared::P2 { call, .. } => call.task(),
+            Prepared::P2 { call, .. } => call.group(),
         }
     }
 

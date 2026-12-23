@@ -27,7 +27,7 @@ pub fn got_symlink_permission(tmpdir: &File) -> bool {
     }
     let link = "some_hopefully_unique_link_name";
 
-    match h::symlink_file(tmpdir, r"nonexisting_target", link) {
+    match h::symlink(tmpdir, r"nonexisting_target", link) {
         // ERROR_PRIVILEGE_NOT_HELD = 1314
         Err(ref err) if err.raw_os_error() == Some(1314) => false,
         Ok(_) | Err(_) => true,
@@ -39,14 +39,31 @@ fn able_to_not_follow_symlinks_while_hard_linking() -> bool {
 }
 
 #[test]
-fn open_directory_with_truncate_is_error() {
+fn open_directory_with_truncate_is_directory() {
     let tmpdir = tmpdir();
     let start = h::dir_of(&tmpdir);
     let mut options = p::OpenOptions::new();
-    // The `maybe_dir` part of this test is gone along with the option itself.
-    options.truncate(true).read(true).write(true);
-    p::create_dir(&start, Path::new("test"), &p::DirOptions::new()).unwrap();
-    assert!(p::open(&start, Path::new("test"), &options).is_err());
+    options
+        .maybe_dir(true)
+        .truncate(true)
+        .read(true)
+        .write(true);
+    p::create_dir(&start, Path::new("test")).unwrap();
+    for path in [Path::new("test"), Path::new(".")] {
+        for follow in [p::FollowSymlinks::Yes, p::FollowSymlinks::No] {
+            for create in [false, true] {
+                options.follow(follow).create(create);
+                let err = p::open(&start, path, &options).unwrap_err();
+                assert!(
+                    matches!(
+                        crate::filesystem::ErrorCode::from(&err),
+                        crate::filesystem::ErrorCode::IsDirectory
+                    ),
+                    "{path:?}, {options:?}: {err}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -57,15 +74,13 @@ fn dir_entry_methods() {
     h::create_dir_all(&start, "a").unwrap();
     h::create(&start, "b").unwrap();
 
-    // `DirEntry::file_type` is gone; the metadata checks still cover this.
-    for file in h::read_dir(&start, ".").unwrap().map(|f| f.unwrap()) {
-        let fname = file.file_name();
+    for (fname, ty) in p::read_dir(&start).unwrap().map(|f| f.unwrap()) {
         match fname.to_str() {
             Some("a") => {
-                assert!(file.metadata().unwrap().is_dir());
+                assert!(ty.is_dir());
             }
             Some("b") => {
-                assert!(file.metadata().unwrap().file_type().is_file());
+                assert!(ty.is_file());
             }
             f => panic!("unknown file name: {f:?}"),
         }
@@ -600,10 +615,13 @@ fn file_test_directoryinfo_readdir() {
         let msg = msg_str.as_bytes();
         check!(w.write(msg));
     }
-    let files = check!(h::read_dir(&start, dir));
+    let files = {
+        let dir_handle = check!(p::open_dir(&start, dir.as_ref()));
+        check!(p::read_dir(&dir_handle))
+    };
     let mut mem = [0; 4];
     for f in files {
-        let f = f.unwrap().file_name();
+        let (f, _ty) = f.unwrap();
         {
             check!(check!(h::open(&start, &f)).read(&mut mem));
             let read_str = str::from_utf8(&mem).unwrap();
@@ -746,7 +764,7 @@ fn symlinks_work() {
     let out = "out.txt";
 
     check!(check!(h::create(&start, &input)).write("foobar".as_bytes()));
-    check!(h::symlink_file(&start, &input, &out));
+    check!(h::symlink(&start, &input, &out));
     assert!(
         check!(h::symlink_metadata(&start, out))
             .file_type()
@@ -772,7 +790,7 @@ fn symlink_noexist() {
 
     // Use a relative path for testing. Symlinks get normalized by Windows,
     // so we might not get the same path back for absolute paths
-    check!(h::symlink_file(&start, &"foo", "bar"));
+    check!(h::symlink(&start, &"foo", "bar"));
     assert_eq!(
         check!(p::read_link(&start, Path::new("bar")))
             .to_str()
@@ -807,7 +825,7 @@ fn read_link() {
     if !got_symlink_permission(&start) {
         return;
     };
-    check!(h::symlink_file(&start, &"foo", &link));
+    check!(h::symlink(&start, &"foo", &link));
     assert_eq!(
         check!(p::read_link(&start, Path::new(&link)))
             .to_str()
@@ -828,25 +846,28 @@ fn readlink_not_symlink() {
 
 #[cfg(not(windows))]
 #[test]
-fn read_link_contents() {
+fn read_link_relative() {
     let tmpdir = tmpdir();
     let start = h::dir_of(&tmpdir);
     let link = "link";
     if !got_symlink_permission(&start) {
         return;
     };
-    check!(h::symlink_file(&start, &"foo", &link));
+    check!(h::symlink(&start, &"foo", &link));
     assert_eq!(
-        check!(super::super::read_link_contents(&start, Path::new(link)))
+        check!(super::super::read_link(&start, Path::new(link)))
             .to_str()
             .unwrap(),
         "foo"
     );
 }
 
+/// Reading a symlink whose target is absolute is refused, even though the
+/// underlying `readlinkat` would succeed, to avoid leaking information about
+/// the host filesystem outside the sandbox.
 #[cfg(not(windows))]
 #[test]
-fn read_link_contents_absolute() {
+fn read_link_absolute() {
     let tmpdir = tmpdir();
     let start = h::dir_of(&tmpdir);
     let link = "link";
@@ -854,12 +875,41 @@ fn read_link_contents_absolute() {
         return;
     };
     check!(std::os::unix::fs::symlink("/foo", tmpdir.path().join(link)));
-    assert_eq!(
-        check!(super::super::read_link_contents(&start, Path::new(link)))
-            .to_str()
-            .unwrap(),
-        "/foo"
+    error_contains!(
+        super::super::read_link(&start, Path::new(link)),
+        "a path led outside of the filesystem"
     );
+}
+
+/// Paths which resolve outside of `start` are refused, regardless of whether
+/// what they name exists or is a symlink.
+#[test]
+fn read_link_escape() {
+    let tmpdir = tmpdir();
+    let root = h::dir_of(&tmpdir);
+    check!(h::create_dir(&root, "sandbox"));
+    check!(h::create_dir(&root, "sandbox/sub"));
+    check!(h::create(&root, "secret"));
+    let start = check!(p::open(&root, Path::new("sandbox"), &p::dir_options()));
+
+    let mut paths = vec![
+        PathBuf::from("../secret"),
+        PathBuf::from("../nope"),
+        PathBuf::from("sub/../../secret"),
+        tmpdir.path().join("secret"),
+        tmpdir.path().join("nope"),
+    ];
+    if got_symlink_permission(&root) {
+        check!(h::symlink(&root, &"secret", &"link"));
+        paths.push(PathBuf::from("../link"));
+        paths.push(tmpdir.path().join("link"));
+    }
+    for path in paths {
+        error_contains!(
+            p::read_link(&start, &path),
+            "a path led outside of the filesystem"
+        );
+    }
 }
 
 #[test]
@@ -1027,22 +1077,10 @@ fn mkdir_trailing_slash() {
 }
 
 #[test]
-fn dir_entry_debug() {
-    let tmpdir = tmpdir();
-    let start = h::dir_of(&tmpdir);
-    h::create(&start, "b").unwrap();
-    let mut read_dir = h::read_dir(&start, ".").unwrap();
-    let dir_entry = read_dir.next().unwrap().unwrap();
-    let actual = format!("{dir_entry:?}");
-    let expected = format!("DirEntry({:?})", dir_entry.file_name());
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn read_dir_not_found() {
     let tmpdir = tmpdir();
     let start = h::dir_of(&tmpdir);
-    let res = h::read_dir(&start, "path/that/does/not/exist");
+    let res = p::open_dir(&start, "path/that/does/not/exist".as_ref());
     assert_eq!(res.err().unwrap().kind(), ErrorKind::NotFound);
 }
 
@@ -1077,7 +1115,7 @@ fn create_dir_all_with_junctions() {
     if !got_symlink_permission(&start) {
         return;
     };
-    check!(h::symlink_dir(&start, &target, &link));
+    check!(h::symlink(&start, &target, &link));
     check!(h::create_dir_all(&start, &d));
     assert!(h::is_dir(&start, link));
     assert!(h::exists(&start, d));
@@ -1133,7 +1171,7 @@ fn symlink_hard_link() {
     check!(h::create(&start, "file"));
 
     // Create "symlink", a symlink to "file".
-    check!(h::symlink_file(&start, "file", "symlink"));
+    check!(h::symlink(&start, "file", "symlink"));
 
     // Create "hard_link", a hard link to "symlink".
     check!(p::hard_link(

@@ -6,7 +6,7 @@ use crate::isa::riscv64::settings as riscv_settings;
 use crate::isa::{
     Builder as IsaBuilder, FunctionAlignment, IsaFlagsHashKey, OwnedTargetIsa, TargetIsa,
 };
-#[cfg(feature = "unwind")]
+use crate::loop_analysis::LoopAnalysis;
 use crate::machinst::CompiledCode;
 use crate::machinst::{
     CompiledCodeStencil, MachInst, MachTextSectionBuilder, Reg, SigSet, TextSectionBuilder, VCode,
@@ -37,6 +37,19 @@ pub struct Riscv64Backend {
 }
 
 impl Riscv64Backend {
+    fn supports_vector_element_type(&self, ty: Type) -> bool {
+        use ir::types::*;
+
+        match ty {
+            I8 | I16 | I32 | I64 => true,
+            // FP16 vector operations require Zvfh.
+            F16 => self.isa_flags.has_f() && self.isa_flags.has_zvfh(),
+            F32 => self.isa_flags.has_f(),
+            F64 => self.isa_flags.has_d(),
+            _ => false,
+        }
+    }
+
     /// Create a new riscv64 backend with the given (shared) flags.
     pub fn new_with_flags(
         triple: Triple,
@@ -56,6 +69,7 @@ impl Riscv64Backend {
         &self,
         func: &Function,
         domtree: &DominatorTree,
+        loop_analysis: &LoopAnalysis,
         regalloc_ctx: &mut regalloc2::Ctx,
         ctrl_plane: &mut ControlPlane,
     ) -> CodegenResult<VCode<inst::Inst>> {
@@ -65,6 +79,7 @@ impl Riscv64Backend {
         compile::compile::<Riscv64Backend>(
             func,
             domtree,
+            loop_analysis,
             regalloc_ctx,
             self,
             abi,
@@ -80,11 +95,12 @@ impl TargetIsa for Riscv64Backend {
         &self,
         func: &Function,
         domtree: &DominatorTree,
+        loop_analysis: &LoopAnalysis,
         regalloc_ctx: &mut regalloc2::Ctx,
         want_disasm: bool,
         ctrl_plane: &mut ControlPlane,
     ) -> CodegenResult<CompiledCodeStencil> {
-        let vcode = self.compile_vcode(func, domtree, regalloc_ctx, ctrl_plane)?;
+        let vcode = self.compile_vcode(func, domtree, loop_analysis, regalloc_ctx, ctrl_plane)?;
 
         let want_disasm = want_disasm || log::log_enabled!(log::Level::Debug);
         let emit_result = vcode.emit(&regalloc_ctx.output, want_disasm, &self.flags, ctrl_plane)?;
@@ -95,13 +111,14 @@ impl TargetIsa for Riscv64Backend {
             log::debug!("disassembly:\n{disasm}");
         }
 
-        Ok(CompiledCodeStencil {
+        Ok(CompiledCodeStencil(CompiledCode {
             buffer,
+            constants: emit_result.constants,
             vcode: emit_result.disasm,
             value_labels_ranges,
             bb_starts: emit_result.bb_offsets,
             bb_edges: emit_result.bb_edges,
-        })
+        }))
     }
 
     fn name(&self) -> &'static str {
@@ -212,6 +229,12 @@ impl TargetIsa for Riscv64Backend {
 
     fn has_native_fma(&self) -> bool {
         true
+    }
+
+    fn supports_vector_load_store(&self, ty: Type) -> bool {
+        ty.is_vector()
+            && u64::from(ty.bits()) <= self.isa_flags.min_vec_reg_size()
+            && self.supports_vector_element_type(ty.lane_type())
     }
 
     fn has_round(&self) -> bool {

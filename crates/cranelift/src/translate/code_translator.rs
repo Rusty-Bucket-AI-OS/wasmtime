@@ -73,12 +73,12 @@
 
 use crate::bounds_checks::{BoundsCheck, bounds_check_and_compute_addr};
 use crate::func_environ::{Extension, FuncEnvironment};
-use crate::translate::TargetEnvironment;
 use crate::translate::environ::StructFieldsVec;
 use crate::translate::stack::{ControlStackFrame, ElseData};
 use crate::translate::translation_utils::{
     block_with_params, blocktype_params_results, f32_translation, f64_translation, set_block_params,
 };
+use crate::translate::{HeapData, TargetEnvironment};
 use crate::trap::TranslateTrap;
 use crate::{MAX_BR_TABLE_TARGETS, Reachability};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -93,7 +93,7 @@ use itertools::Itertools;
 use smallvec::{SmallVec, ToSmallVec};
 use std::collections::{HashMap, hash_map};
 use std::vec::Vec;
-use wasmparser::{FuncValidator, MemArg, Operator, WasmModuleResources};
+use wasmparser::{FuncValidator, MemArg, MemArgTarget, Operator, Ordering, WasmModuleResources};
 use wasmtime_environ::{
     DataIndex, ElemIndex, FuncIndex, GlobalIndex, MemoryIndex, TableIndex, TagIndex, TypeConvert,
     TypeIndex, WasmHeapType, WasmRefType, WasmResult, WasmValType, wasm_unsupported,
@@ -307,7 +307,17 @@ pub fn translate_operator(
 
             let next_block = builder.create_block();
             let (params, results) = blocktype_params_results(validator, *blockty)?;
-            let (destination, else_data) = if params.clone().eq(results.clone()) {
+
+            // We don't need an `else` if every parameter is a subtype of the
+            // result.
+            let resources = validator.resources();
+            let else_is_optional = params.len() == results.len()
+                && params
+                    .clone()
+                    .zip(results.clone())
+                    .all(|(param, result)| resources.is_subtype(param, result));
+
+            let (destination, else_data) = if else_is_optional {
                 // It is possible there is no `else` block, so we will only
                 // allocate a block for it if/when we find the `else`. For now,
                 // we if the condition isn't true, then we jump directly to the
@@ -445,15 +455,13 @@ pub fn translate_operator(
                             builder.set_cold_block(else_block);
                         }
 
-                        // You might be expecting that we push the parameters for this
-                        // `else` block here, something like this:
-                        //
-                        //     state.pushn(&control_stack_frame.params);
-                        //
-                        // We don't do that because they are already on the top of the stack
-                        // for us: we pushed the parameters twice when we saw the initial
-                        // `if` so that we wouldn't have to save the parameters in the
-                        // `ControlStackFrame` as another `Vec` allocation.
+                        // Push the parameters for this `else` block again; they
+                        // were saved in the control frame by `push_if`.
+                        let frame = &environ.stacks.control_stack[i];
+                        frame.reset_value_stack_to_else_params(
+                            &mut environ.stacks.stack,
+                            &mut environ.stacks.stack_shape,
+                        );
 
                         builder.switch_to_block(else_block);
 
@@ -1421,7 +1429,10 @@ pub fn translate_operator(
                 Operator::MemoryAtomicWait32 { .. } => I32,
                 _ => unreachable!(),
             };
-            let memory_index = MemoryIndex::from_u32(memarg.memory);
+            let memory_index = match memarg.target {
+                MemArgTarget::Memory(index) => MemoryIndex::from_u32(index),
+                MemArgTarget::Array(_) => return Err(wasm_unsupported!("should not be valid")),
+            };
             let heap = environ.get_or_create_heap(builder.func, memory_index);
             let timeout = environ.stacks.pop1(); // 64 (fixed)
             let expected = environ.stacks.pop1(); // 32 or 64 (per the `Ixx` in `IxxAtomicWait`)
@@ -1447,7 +1458,10 @@ pub fn translate_operator(
             environ.stacks.push1(res);
         }
         Operator::MemoryAtomicNotify { memarg } => {
-            let memory_index = MemoryIndex::from_u32(memarg.memory);
+            let memory_index = match memarg.target {
+                MemArgTarget::Memory(index) => MemoryIndex::from_u32(index),
+                MemArgTarget::Array(_) => return Err(wasm_unsupported!("should not be valid")),
+            };
             let heap = environ.get_or_create_heap(builder.func, memory_index);
             let count = environ.stacks.pop1(); // 32 (fixed)
             let addr = environ.stacks.pop1();
@@ -1665,7 +1679,10 @@ pub fn translate_operator(
             translate_atomic_cas(I64, I32, memarg, builder, environ)?
         }
 
-        Operator::AtomicFence { .. } => {
+        Operator::AtomicFence { ordering } => {
+            if *ordering != Ordering::SeqCst {
+                return Err(wasm_unsupported!("acquire-release-atomics"));
+            }
             builder.ins().fence();
         }
         Operator::MemoryCopy { src_mem, dst_mem } => {
@@ -3170,25 +3187,14 @@ pub fn translate_operator(
             let arg_count = src_types.len() - dst_arity;
 
             let arg_types = &src_types[0..arg_count];
-            for arg_type in arg_types {
-                // We can't bind GC objects using cont.bind at the moment: We
-                // don't have the necessary infrastructure to traverse the
-                // buffers used by cont.bind when looking for GC roots. Thus,
-                // this crude check ensures that these buffers can never contain
-                // GC roots to begin with.
-                if arg_type.is_vmgcref_type_and_not_i31() {
-                    return Err(wasmtime_environ::WasmError::Unsupported(
-                        "cont.bind does not support GC types at the moment".into(),
-                    ));
-                }
-            }
-
             let (original_contobj, args) =
                 environ.stacks.peekn(arg_count + 1).split_last().unwrap();
             let original_contobj = *original_contobj;
             let args = args.to_vec();
 
-            let new_contobj = environ.translate_cont_bind(builder, original_contobj, &args);
+            let arg_types = arg_types.to_vec();
+            let new_contobj =
+                environ.translate_cont_bind(builder, original_contobj, &args, &arg_types);
 
             environ.stacks.popn(arg_count + 1);
             environ.stacks.push1(new_contobj);
@@ -3196,17 +3202,18 @@ pub fn translate_operator(
         Operator::Suspend { tag_index } => {
             let tag_index = TagIndex::from_u32(*tag_index);
             let param_types = environ.tag_params(tag_index).to_vec();
-            let return_types: SmallVec<[_; 8]> = environ
-                .tag_returns(tag_index)
-                .iter()
-                .map(|ty| crate::value_type(environ.isa(), *ty))
-                .collect();
+            let return_types = environ.tag_returns(tag_index).to_vec();
 
             let params = environ.stacks.peekn(param_types.len()).to_vec();
             let param_count = params.len();
 
-            let return_values =
-                environ.translate_suspend(builder, tag_index.as_u32(), &params, &return_types)?;
+            let return_values = environ.translate_suspend(
+                builder,
+                tag_index.as_u32(),
+                &params,
+                &param_types,
+                &return_types,
+            )?;
 
             environ.stacks.popn(param_count);
             environ.stacks.pushn(&return_values);
@@ -3328,45 +3335,43 @@ pub fn translate_operator(
             tag_index,
         } => {
             // Arguments of the continuation we are going to switch to
-            let continuation_argument_types: SmallVec<[_; 8]> = environ
+            let switch_arg_types: SmallVec<[_; 8]> = environ
                 .continuation_arguments(TypeIndex::from_u32(*cont_type_index))
                 .to_smallvec();
             // Arity includes the continuation argument
-            let arity = continuation_argument_types.len();
+            let arity = switch_arg_types.len();
             let (contobj, switch_args) = environ.stacks.peekn(arity).split_last().unwrap();
             let contobj = *contobj;
             let switch_args = switch_args.to_vec();
 
             // Type of the continuation we are going to create by suspending the
             // currently running stack
-            let current_continuation_type = continuation_argument_types.last().unwrap();
+            let current_continuation_type = switch_arg_types.last().unwrap();
             let current_continuation_type = current_continuation_type.unwrap_ref_type();
 
             // Argument types of current_continuation_type. These will in turn
             // be the types of the arguments we receive when someone switches
             // back to this switch instruction
-            let current_continuation_arg_types: SmallVec<[_; 8]> =
-                match current_continuation_type.heap_type {
-                    WasmHeapType::ConcreteCont(index) => {
-                        let mti = index
-                            .as_module_type_index()
-                            .expect("expected module-local type index");
+            let return_types: SmallVec<[_; 8]> = match current_continuation_type.heap_type {
+                WasmHeapType::ConcreteCont(index) => {
+                    let mti = index
+                        .as_module_type_index()
+                        .expect("expected module-local type index");
 
-                        environ
-                            .continuation_arguments_from_interned(mti)
-                            .iter()
-                            .map(|ty| crate::value_type(environ.isa(), *ty))
-                            .collect()
-                    }
-                    _ => panic!("Invalid type on switch"),
-                };
+                    environ
+                        .continuation_arguments_from_interned(mti)
+                        .to_smallvec()
+                }
+                _ => panic!("Invalid type on switch"),
+            };
 
             let switch_return_values = environ.translate_switch(
                 builder,
                 *tag_index,
                 contobj,
                 &switch_args,
-                &current_continuation_arg_types,
+                &switch_arg_types,
+                &return_types,
             )?;
 
             environ.stacks.popn(arity);
@@ -3507,7 +3512,7 @@ fn translate_unreachable_operator(
                             } => {
                                 let else_block = builder.create_block();
                                 let frame = environ.stacks.control_stack.last().unwrap();
-                                frame.truncate_value_stack_to_else_params(
+                                frame.reset_value_stack_to_else_params(
                                     &mut environ.stacks.stack,
                                     &mut environ.stacks.stack_shape,
                                 );
@@ -3523,7 +3528,7 @@ fn translate_unreachable_operator(
                             }
                             ElseData::WithElse { else_block } => {
                                 let frame = environ.stacks.control_stack.last().unwrap();
-                                frame.truncate_value_stack_to_else_params(
+                                frame.reset_value_stack_to_else_params(
                                     &mut environ.stacks.stack,
                                     &mut environ.stacks.stack_shape,
                                 );
@@ -3532,11 +3537,6 @@ fn translate_unreachable_operator(
                         };
 
                         builder.switch_to_block(else_block);
-
-                        // Again, no need to push the parameters for the `else`,
-                        // since we already did when we saw the original `if`. See
-                        // the comment for translating `Operator::Else` in
-                        // `translate_operator` for details.
                     }
                 }
                 _ => unreachable!(),
@@ -3621,9 +3621,46 @@ fn prepare_addr(
 ) -> WasmResult<Reachability<(MemFlagsData, Value, Value)>> {
     let index = environ.stacks.pop1();
 
-    let memory_index = MemoryIndex::from_u32(memarg.memory);
+    let memory_index = match memarg.target {
+        MemArgTarget::Memory(index) => MemoryIndex::from_u32(index),
+        MemArgTarget::Array(_) => return Err(wasm_unsupported!("multibyte-array-access proposal")),
+    };
     let heap = environ.get_or_create_heap(builder.func, memory_index);
+    let heap = environ.heaps()[heap].clone();
+    let addr = match heap_addr(memarg, access_size, &heap, index, builder, environ) {
+        Reachability::Unreachable => return Ok(Reachability::Unreachable),
+        Reachability::Reachable(a) => a,
+    };
 
+    // Note that we don't set `is_aligned` here, even if the load instruction's
+    // alignment immediate may say it's aligned, because WebAssembly's
+    // immediate field is just a hint, while Cranelift's aligned flag needs a
+    // guarantee. WebAssembly memory accesses are always little-endian.
+    let mut flags = MemFlagsData::new();
+    flags.set_endianness(ir::Endianness::Little);
+
+    // The access occurs to a per-memory disjoint category of abstract
+    // state. This may allow alias analysis to merge redundant loads,
+    // etc. when heap accesses occur interleaved with other (table,
+    // vmctx, stack) accesses.
+    let region = environ.memory_alias_region(builder.func, memory_index);
+    flags.set_alias_region(Some(region));
+
+    Ok(Reachability::Reachable((flags, index, addr)))
+}
+
+/// Bounds checks an access of `access_size` bytes at the Wasm address `index`
+/// plus `memarg.offset` in `heap`, and computes its native address.
+///
+/// Returns `Unreachable` when the access will unconditionally trap.
+fn heap_addr(
+    memarg: &MemArg,
+    access_size: u8,
+    heap: &HeapData,
+    index: Value,
+    builder: &mut FunctionBuilder,
+    environ: &mut FuncEnvironment<'_>,
+) -> Reachability<Value> {
     // How exactly the bounds check is performed here and what it's performed
     // on is a bit tricky. Generally we want to rely on access violations (e.g.
     // segfaults) to generate traps since that means we don't have to bounds
@@ -3694,14 +3731,13 @@ fn prepare_addr(
     // offsets in `memarg` are <=2gb, which means we get the fast path of one
     // `heap_addr` instruction plus a hardcoded i32-offset in memory-related
     // instructions.
-    let heap = environ.heaps()[heap].clone();
-    let addr = match u32::try_from(memarg.offset) {
+    match u32::try_from(memarg.offset) {
         // If our offset fits within a u32, then we can place the it into the
         // offset immediate of the `heap_addr` instruction.
         Ok(offset) => bounds_check_and_compute_addr(
             builder,
             environ,
-            &heap,
+            heap,
             index,
             BoundsCheck::StaticOffset {
                 offset,
@@ -3749,7 +3785,7 @@ fn prepare_addr(
             bounds_check_and_compute_addr(
                 builder,
                 environ,
-                &heap,
+                heap,
                 adjusted_index,
                 BoundsCheck::StaticOffset {
                     offset: 0,
@@ -3758,27 +3794,7 @@ fn prepare_addr(
                 ir::TrapCode::HEAP_OUT_OF_BOUNDS,
             )
         }
-    };
-    let addr = match addr {
-        Reachability::Unreachable => return Ok(Reachability::Unreachable),
-        Reachability::Reachable(a) => a,
-    };
-
-    // Note that we don't set `is_aligned` here, even if the load instruction's
-    // alignment immediate may says it's aligned, because WebAssembly's
-    // immediate field is just a hint, while Cranelift's aligned flag needs a
-    // guarantee. WebAssembly memory accesses are always little-endian.
-    let mut flags = MemFlagsData::new();
-    flags.set_endianness(ir::Endianness::Little);
-
-    // The access occurs to a per-memory disjoint category of abstract
-    // state. This may allow alias analysis to merge redundant loads,
-    // etc. when heap accesses occur interleaved with other (table,
-    // vmctx, stack) accesses.
-    let region = environ.memory_alias_region(builder.func, memory_index);
-    flags.set_alias_region(Some(region));
-
-    Ok(Reachability::Reachable((flags, index, addr)))
+    }
 }
 
 fn align_atomic_addr(
@@ -3815,14 +3831,28 @@ fn align_atomic_addr(
 
 /// Like `prepare_addr` but for atomic accesses.
 ///
+/// If the access stores `stored`, checks for watchpoints (see `watch_store`)
+/// after the alignment check and before computing the native address.
+///
 /// Returns `None` when the Wasm access will unconditionally trap.
 fn prepare_atomic_addr(
     memarg: &MemArg,
     loaded_bytes: u8,
+    stored: Option<Value>,
     builder: &mut FunctionBuilder,
     environ: &mut FuncEnvironment<'_>,
 ) -> WasmResult<Reachability<(MemFlagsData, Value, Value)>> {
+    if memarg.ordering.is_some() {
+        return Err(wasm_unsupported!("acquire-release-atomics"));
+    }
     align_atomic_addr(memarg, loaded_bytes, builder, environ);
+    if let Some(stored) = stored {
+        if let Reachability::Unreachable =
+            watch_store(memarg, loaded_bytes, stored, builder, environ)?
+        {
+            return Ok(Reachability::Unreachable);
+        }
+    }
     prepare_addr(memarg, loaded_bytes, builder, environ)
 }
 
@@ -3863,6 +3893,10 @@ fn translate_store(
     let val_ty = builder.func.dfg.value_type(val);
     let mem_op_size = mem_op_size(opcode, val_ty);
 
+    unwrap_or_return_unreachable_state!(
+        environ,
+        watch_store(memarg, mem_op_size, val, builder, environ)?
+    );
     let (flags, wasm_index, base) = unwrap_or_return_unreachable_state!(
         environ,
         prepare_addr(memarg, mem_op_size, builder, environ)?
@@ -3875,6 +3909,47 @@ fn translate_store(
         .ins()
         .Store(opcode, val_ty, flags, Offset32::new(0), val, base);
     Ok(())
+}
+
+/// Before a store of `value`, `size` bytes at the Wasm address at the top of
+/// the stack plus `memarg.offset`, checks the memory's shadow for watchpoints,
+/// if it has one.
+///
+/// The shadow is as large as the memory, so the shadow's bounds check passes
+/// exactly when the store's does.
+fn watch_store(
+    memarg: &MemArg,
+    size: u8,
+    value: Value,
+    builder: &mut FunctionBuilder,
+    environ: &mut FuncEnvironment<'_>,
+) -> WasmResult<Reachability<()>> {
+    let memory = match memarg.target {
+        MemArgTarget::Memory(index) => MemoryIndex::from_u32(index),
+        MemArgTarget::Array(_) => return Err(wasm_unsupported!("multibyte-array-access proposal")),
+    };
+    let heap = environ.get_or_create_heap(builder.func, memory);
+    let Some(shadow) = environ.heaps()[heap].shadow else {
+        return Ok(Reachability::Reachable(()));
+    };
+    let shadow = environ.heaps()[shadow].clone();
+    let index = environ.stacks.pop1();
+    let shadow_addr = heap_addr(memarg, size, &shadow, index, builder, environ);
+    let Reachability::Reachable(shadow_addr) = shadow_addr else {
+        environ.stacks.push1(index);
+        return Ok(Reachability::Unreachable);
+    };
+    environ.watch_store(
+        builder,
+        memory,
+        shadow_addr,
+        index,
+        memarg.offset,
+        size,
+        value,
+    );
+    environ.stacks.push1(index);
+    Ok(Reachability::Reachable(()))
 }
 
 fn mem_op_size(opcode: ir::Opcode, ty: Type) -> u8 {
@@ -3931,6 +4006,7 @@ fn translate_atomic_rmw(
         prepare_atomic_addr(
             memarg,
             u8::try_from(access_ty.bytes()).unwrap(),
+            Some(arg2),
             builder,
             environ,
         )?
@@ -3986,6 +4062,7 @@ fn translate_atomic_cas(
         prepare_atomic_addr(
             memarg,
             u8::try_from(access_ty.bytes()).unwrap(),
+            Some(replacement),
             builder,
             environ,
         )?
@@ -4027,6 +4104,7 @@ fn translate_atomic_load(
         prepare_atomic_addr(
             memarg,
             u8::try_from(access_ty.bytes()).unwrap(),
+            None,
             builder,
             environ,
         )?
@@ -4074,6 +4152,7 @@ fn translate_atomic_store(
         prepare_atomic_addr(
             memarg,
             u8::try_from(access_ty.bytes()).unwrap(),
+            Some(data),
             builder,
             environ,
         )?

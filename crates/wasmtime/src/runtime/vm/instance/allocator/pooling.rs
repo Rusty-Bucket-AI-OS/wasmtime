@@ -142,12 +142,6 @@ use wasmtime_environ::{
     component::{Component, VMComponentOffsets},
 };
 
-fn round_up_to_pow2(n: usize, to: usize) -> usize {
-    debug_assert!(to > 0);
-    debug_assert!(to.is_power_of_two());
-    (n + to - 1) & !(to - 1)
-}
-
 impl PoolingAllocationConfig {
     /// Tests whether [`Self::pagemap_scan`] is available or not on the host
     /// system.
@@ -268,6 +262,13 @@ impl Drop for PoolingInstanceAllocator {
 }
 
 impl PoolingInstanceAllocator {
+    /// Releases memory kept resident for unused slots, returning the number
+    /// of bytes released. See
+    /// [`MemoryPool::release_resident_unused_memory`].
+    pub fn release_resident_unused_memory(&self) -> usize {
+        self.memories.release_resident_unused_memory()
+    }
+
     /// Creates a new pooling instance allocator with the given strategy and limits.
     pub fn new(config: &PoolingAllocationConfig, tunables: &Tunables) -> Result<Self> {
         Ok(Self {
@@ -306,11 +307,11 @@ impl PoolingInstanceAllocator {
         })
     }
 
-    fn core_instance_size(&self) -> usize {
-        round_up_to_pow2(
-            self.config.limits.core_instance_size,
-            mem::align_of::<Instance>(),
-        )
+    fn max_core_instance_size(&self) -> Option<usize> {
+        self.config
+            .limits
+            .core_instance_size
+            .checked_next_multiple_of(mem::align_of::<Instance>())
     }
 
     fn validate_table_plans(&self, module: &Module) -> Result<()> {
@@ -323,7 +324,11 @@ impl PoolingInstanceAllocator {
 
     fn validate_core_instance_size(&self, offsets: &VMOffsets<HostPtr>) -> Result<()> {
         let layout = Instance::alloc_layout(offsets);
-        if layout.size() <= self.core_instance_size() {
+        let Some(max) = self.max_core_instance_size() else {
+            return Ok(());
+        };
+
+        if layout.size() <= max {
             return Ok(());
         }
 
@@ -337,9 +342,8 @@ impl PoolingInstanceAllocator {
         let mut message = format!(
             "instance allocation for this module \
              requires {} bytes which exceeds the configured maximum \
-             of {} bytes; breakdown of allocation requirement:\n\n",
+             of {max} bytes; breakdown of allocation requirement:\n\n",
             layout.size(),
-            self.core_instance_size(),
         );
 
         let mut remaining = layout.size();
@@ -706,14 +710,15 @@ unsafe impl InstanceAllocator for PoolingInstanceAllocator {
                 // SAFETY: `allocation_index` comes from this pool, as an unsafe
                 // contract of this function itself, and it's guaranteed to be no
                 // longer in use so safe to deallocate. The slot couldn't be
-                // preserved so it's dropped here.
+                // preserved so it's dropped here. The next allocation of this
+                // slot will re-create the image state and will reset the
+                // contents back to zero before attempting to use it.
                 //
                 // Note that at this point it's not clear how many bytes are
                 // resident in memory, so it's inevitably going to leave statistics
                 // a little off. Also note though that non-Linux platforms don't
-                // keep track of resident bytes anyway, and this path is only
-                // reachable on non-Linux platforms because Linux can't return an
-                // error.
+                // keep track of resident bytes anyway, and on Linux this path
+                // is only reachable for a slot poisoned by a failed grow.
                 unsafe {
                     self.memories.deallocate(allocation_index, None, 0);
                 }

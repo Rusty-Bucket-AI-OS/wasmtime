@@ -23,7 +23,12 @@ impl outgoing_handler::Host for WasiHttpCtxView<'_> {
         request_id: Resource<HostOutgoingRequest>,
         options: Option<Resource<types::RequestOptions>>,
     ) -> HttpResult<Resource<HostFutureIncomingResponse>> {
-        let opts = options.and_then(|opts| self.table.get(&opts).ok()).cloned();
+        // `options` is an `own` parameter (`outgoing-handler.handle` takes ownership of it, per
+        // `wasi:http` types.wit), so it must be consumed from the table like `request` below.
+        let opts = match options {
+            Some(id) => Some(self.table.delete(id)?),
+            None => None,
+        };
 
         let req = self.table.delete(request_id)?;
 
@@ -56,18 +61,10 @@ impl outgoing_handler::Host for WasiHttpCtxView<'_> {
         });
 
         let scheme = match req.scheme {
-            Some(scheme) => {
-                let scheme = match scheme {
-                    Scheme::Http => http::uri::Scheme::HTTP,
-                    Scheme::Https => http::uri::Scheme::HTTPS,
-                    Scheme::Other(scheme) => http::uri::Scheme::try_from(scheme.as_str())
-                        .map_err(|_| types::ErrorCode::HttpProtocolError)?,
-                };
-                if !self.hooks.is_supported_scheme(&scheme) {
-                    return Err(types::ErrorCode::HttpProtocolError.into());
-                }
-                scheme
-            }
+            Some(Scheme::Http) => http::uri::Scheme::HTTP,
+            Some(Scheme::Https) => http::uri::Scheme::HTTPS,
+            Some(Scheme::Other(scheme)) => http::uri::Scheme::try_from(scheme.as_str())
+                .map_err(|_| types::ErrorCode::HttpProtocolError)?,
             // Note that a hook returning `None` here means that guests are
             // required to specify a scheme themselves.
             None => self
@@ -75,6 +72,9 @@ impl outgoing_handler::Host for WasiHttpCtxView<'_> {
                 .default_scheme()
                 .ok_or(types::ErrorCode::HttpProtocolError)?,
         };
+        if !self.hooks.is_supported_scheme(&scheme) {
+            return Err(types::ErrorCode::HttpProtocolError.into());
+        }
 
         let authority = req.authority.unwrap_or_else(String::new);
 
@@ -127,5 +127,33 @@ impl outgoing_handler::Host for WasiHttpCtxView<'_> {
         Ok(self
             .table
             .push(HostFutureIncomingResponse::Pending(future))?)
+    }
+}
+
+mod named {
+    use crate::WasiHttpNamedView;
+    use crate::p2::bindings::http::types;
+    use crate::p2::bindings::named_imports::wasi::http::outgoing_handler;
+    use crate::p2::types::{HostFutureIncomingResponse, HostOutgoingRequest};
+    use crate::p2::{HttpError, HttpResult};
+    use wasmtime::component::Resource;
+    use wasmtime_wasi::{NamedId, WasiCtxNamedView};
+
+    impl<T> outgoing_handler::Host for WasiCtxNamedView<'_, T>
+    where
+        T: WasiHttpNamedView,
+    {
+        fn handle(
+            &mut self,
+            id: NamedId,
+            request_id: Resource<HostOutgoingRequest>,
+            options: Option<Resource<types::RequestOptions>>,
+        ) -> HttpResult<Resource<HostFutureIncomingResponse>> {
+            super::outgoing_handler::Host::handle(&mut self.0.http(id), request_id, options)
+        }
+
+        fn convert_error_code(&mut self, err: HttpError) -> wasmtime::Result<types::ErrorCode> {
+            err.downcast()
+        }
     }
 }

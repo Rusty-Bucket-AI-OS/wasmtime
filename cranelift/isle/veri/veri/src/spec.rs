@@ -1,6 +1,6 @@
 use anyhow::{Ok, Result, bail, format_err};
 use cranelift_isle::{
-    ast::{self, AttrKind, AttrTarget, Def, Ident, Model, ModelType, Modifies, SpecOp},
+    ast::{self, AttrKind, AttrTarget, Def, Ident, Lanes, Model, ModelType, Modifies, SpecOp},
     lexer::Pos,
     sema::{ReturnKind, RuleId, Sym, Term, TermEnv, TermId, TypeEnv, TypeId},
 };
@@ -50,6 +50,8 @@ pub enum ExprKind {
 
     // Get the width of a bitvector
     WidthOf(Expr),
+    // Get the number of lanes of a bitvector
+    LanesOf(Expr),
 
     // Boolean operations
     Not(Expr),
@@ -165,6 +167,9 @@ pub enum ExprKind {
     Match(Expr, Vec<Arm>),
     // Let bindings
     Let(Vec<(Ident, Expr)>, Expr),
+
+    // Lane mapping: (binders, body, reduction)
+    LaneMap(Vec<(Ident, Expr)>, Expr, Lanes),
     // With scope.
     With(Vec<Ident>, Expr),
     // Macro definition.
@@ -342,6 +347,7 @@ impl ExprKind {
                 SpecOp::Int2BV => binary_expr!(ExprKind::Int2BV, args, pos),
                 SpecOp::BV2Nat => unary_expr!(ExprKind::BV2Nat, args, pos),
                 SpecOp::WidthOf => unary_expr!(ExprKind::WidthOf, args, pos),
+                SpecOp::LanesOf => unary_expr!(ExprKind::LanesOf, args, pos),
                 SpecOp::ToFP => binary_expr!(ExprKind::ToFP, args, pos),
                 SpecOp::ToFPUnsigned => binary_expr!(ExprKind::ToFPUnsigned, args, pos),
                 SpecOp::ToFPFromFP => binary_expr!(ExprKind::ToFPFromFP, args, pos),
@@ -418,6 +424,19 @@ impl ExprKind {
                     .collect();
                 let body = expr_from_ast(body);
                 ExprKind::Let(defs, body)
+            }
+            ast::SpecExpr::LaneMap {
+                binders,
+                body,
+                reduce,
+                pos: _,
+            } => {
+                let binders = binders
+                    .iter()
+                    .map(|(ident, x)| (ident.clone(), expr_from_ast(x)))
+                    .collect();
+                let body = expr_from_ast(body);
+                ExprKind::LaneMap(binders, body, *reduce)
             }
             ast::SpecExpr::With {
                 decls,
@@ -625,6 +644,8 @@ pub struct SpecEnv {
 
     /// Model for the given type.
     pub type_model: HashMap<TypeId, Compound>,
+    /// Widths from `(bv (w1 w2 ...))` models.
+    pub type_model_widths: HashMap<TypeId, Vec<usize>>,
 
     /// Value for the given constant.
     pub const_value: HashMap<Sym, Expr>,
@@ -645,6 +666,7 @@ impl SpecEnv {
             priority: HashSet::new(),
             rule_tags: HashMap::new(),
             type_model: HashMap::new(),
+            type_model_widths: HashMap::new(),
             const_value: HashMap::new(),
             macros: HashMap::new(),
         };
@@ -755,6 +777,9 @@ impl SpecEnv {
         );
         self.type_model
             .insert(type_id, Compound::from_ast(model_type));
+        if let ModelType::BitVecOneOf(widths) = model_type {
+            self.type_model_widths.insert(type_id, widths.clone());
+        }
     }
 
     fn collect_state(&mut self, defs: &[Def]) -> Result<()> {
@@ -919,7 +944,8 @@ impl SpecEnv {
     ) -> Result<()> {
         for (term_id, spec) in &self.term_spec {
             let term = &termenv.terms[term_id.index()];
-            if !Self::term_returns_option(term, tyenv) {
+            // An extractor's requires are assumed, so only constructors apply.
+            if !term.has_constructor() || !Self::term_returns_option(term, tyenv) {
                 continue;
             }
             if !spec.requires.is_empty() {
@@ -944,11 +970,7 @@ impl SpecEnv {
         }
 
         // Extractor
-        if term.has_extractor() {
-            return true;
-        }
-
-        false
+        term.has_extractor()
     }
 
     fn check_for_chained_terms_with_spec(&self) {

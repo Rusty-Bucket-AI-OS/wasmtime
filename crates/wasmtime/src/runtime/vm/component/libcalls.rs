@@ -15,7 +15,7 @@ use core::ptr::NonNull;
 use core::slice;
 use wasmtime_environ::component::*;
 
-const UTF16_TAG: usize = 1 << 31;
+const UTF16_TAG: usize = Transcode::UTF16_TO_COMPACT_PROBABLY_UTF16_TAG as usize;
 
 macro_rules! signature {
     (@ty size) => (usize);
@@ -668,18 +668,30 @@ fn resource_transfer_borrow(
     instance.resource_transfer_borrow(store, src_idx, src_table, dst_table)
 }
 
+fn resource_transfer_borrow_to_owner(
+    store: &mut dyn VMStore,
+    instance: Instance,
+    src_table: u32,
+    src_idx: u32,
+) -> Result<u32> {
+    let src_table = TypeResourceTableIndex::from_u32(src_table);
+    instance.resource_transfer_borrow_to_owner(store, src_idx, src_table)
+}
+
 fn enter_sync_call(
     store: &mut dyn VMStore,
     instance: Instance,
-    caller_instance: u32,
     callee_async: u32,
     callee_instance: u32,
 ) -> Result<()> {
     store.enter_guest_sync_call(
-        Some(instance.runtime_instance(RuntimeComponentInstanceIndex::from_u32(caller_instance))),
         callee_async != 0,
         instance.runtime_instance(RuntimeComponentInstanceIndex::from_u32(callee_instance)),
     )
+}
+
+fn hostcall_fuel(store: &mut dyn VMStore, _: Instance) -> u64 {
+    u64::try_from(store.hostcall_fuel()).unwrap_or(u64::MAX)
 }
 
 fn exit_sync_call(store: &mut dyn VMStore, instance: Instance) -> Result<()> {
@@ -864,40 +876,20 @@ unsafe fn prepare_call(
 }
 
 #[cfg(feature = "component-model-async")]
-unsafe fn sync_start(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    callback: *mut u8,
-    storage: *mut u8,
-    storage_len: usize,
-    callee: *mut u8,
-    param_count: u32,
-) -> Result<()> {
-    unsafe {
-        store.component_async_store().sync_start(
-            instance,
-            callback.cast::<crate::vm::VMFuncRef>(),
-            NonNull::new(callee).unwrap().cast::<crate::vm::VMFuncRef>(),
-            param_count,
-            storage.cast::<core::mem::MaybeUninit<crate::ValRaw>>(),
-            storage_len,
-        )
-    }
-}
-
-#[cfg(feature = "component-model-async")]
-unsafe fn async_start(
+unsafe fn start_call(
     store: &mut dyn VMStore,
     instance: Instance,
     callback: *mut u8,
     post_return: *mut u8,
+    storage: *mut u8,
+    storage_len: usize,
     callee: *mut u8,
     param_count: u32,
     result_count: u32,
     flags: u32,
-) -> Result<u32> {
+) -> Result<()> {
     unsafe {
-        store.component_async_store().async_start(
+        store.component_async_store().start_call(
             instance,
             callback.cast::<crate::vm::VMFuncRef>(),
             post_return.cast::<crate::vm::VMFuncRef>(),
@@ -905,6 +897,8 @@ unsafe fn async_start(
             param_count,
             result_count,
             flags,
+            storage.cast::<core::mem::MaybeUninit<crate::ValRaw>>(),
+            storage_len,
         )
     }
 }
@@ -1256,7 +1250,7 @@ fn error_context_new(
     debug_msg_len: u32,
 ) -> Result<u32> {
     instance.error_context_new(
-        store.store_opaque_mut(),
+        &mut **store,
         TypeComponentLocalErrorContextTableIndex::from_u32(ty),
         OptionsIndex::from_u32(options),
         debug_msg_address,
@@ -1316,7 +1310,7 @@ fn thread_new_indirect(
     store.component_async_store().thread_new_indirect(
         instance,
         RuntimeComponentInstanceIndex::from_u32(caller),
-        TypeFuncIndex::from_u32(func_ty_id),
+        wasmtime_environ::ModuleInternedTypeIndex::from_u32(func_ty_id),
         RuntimeTableIndex::from_u32(func_table_idx),
         func_idx,
         context as i32,
@@ -1343,17 +1337,11 @@ fn thread_resume_later(
 }
 
 #[cfg(feature = "component-model-async")]
-fn thread_suspend(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller: u32,
-    cancellable: u8,
-) -> Result<bool> {
+fn thread_suspend(store: &mut dyn VMStore, instance: Instance, caller: u32) -> Result<bool> {
     instance
         .suspension_intrinsic(
             store,
             RuntimeComponentInstanceIndex::from_u32(caller),
-            cancellable != 0,
             false,
             SuspensionTarget::None,
         )
@@ -1361,17 +1349,11 @@ fn thread_suspend(
 }
 
 #[cfg(feature = "component-model-async")]
-fn thread_yield(
-    store: &mut dyn VMStore,
-    instance: Instance,
-    caller_instance: u32,
-    cancellable: u8,
-) -> Result<bool> {
+fn thread_yield(store: &mut dyn VMStore, instance: Instance, caller_instance: u32) -> Result<bool> {
     instance
         .suspension_intrinsic(
             store,
             RuntimeComponentInstanceIndex::from_u32(caller_instance),
-            cancellable != 0,
             true,
             SuspensionTarget::None,
         )
@@ -1383,14 +1365,12 @@ fn thread_suspend_then_resume(
     store: &mut dyn VMStore,
     instance: Instance,
     caller: u32,
-    cancellable: u8,
     thread_idx: u32,
 ) -> Result<bool> {
     instance
         .suspension_intrinsic(
             store,
             RuntimeComponentInstanceIndex::from_u32(caller),
-            cancellable != 0,
             false,
             SuspensionTarget::Resume(thread_idx),
         )
@@ -1402,14 +1382,12 @@ fn thread_yield_then_resume(
     store: &mut dyn VMStore,
     instance: Instance,
     caller_instance: u32,
-    cancellable: u8,
     thread_idx: u32,
 ) -> Result<bool> {
     instance
         .suspension_intrinsic(
             store,
             RuntimeComponentInstanceIndex::from_u32(caller_instance),
-            cancellable != 0,
             true,
             SuspensionTarget::Resume(thread_idx),
         )
@@ -1421,14 +1399,12 @@ fn thread_suspend_then_promote(
     store: &mut dyn VMStore,
     instance: Instance,
     caller: u32,
-    cancellable: u8,
     thread_idx: u32,
 ) -> Result<bool> {
     instance
         .suspension_intrinsic(
             store,
             RuntimeComponentInstanceIndex::from_u32(caller),
-            cancellable != 0,
             false,
             SuspensionTarget::Promote(thread_idx),
         )
@@ -1440,14 +1416,12 @@ fn thread_yield_then_promote(
     store: &mut dyn VMStore,
     instance: Instance,
     caller: u32,
-    cancellable: u8,
     thread_idx: u32,
 ) -> Result<bool> {
     instance
         .suspension_intrinsic(
             store,
             RuntimeComponentInstanceIndex::from_u32(caller),
-            cancellable != 0,
             true,
             SuspensionTarget::Promote(thread_idx),
         )

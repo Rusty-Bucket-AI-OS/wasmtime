@@ -336,6 +336,18 @@ impl ABIMachineSpec for AArch64MachineDeps {
                     remaining_reg_vals -= 2;
                     continue;
                 }
+
+                // (Stage C.13) When a composite argument is passed on the
+                // stack, the NGRN is set to 8, so all later integer
+                // arguments are passed on the stack as well.
+                if args_or_rets == ArgsOrRets::Args
+                    && matches!(
+                        call_conv,
+                        isa::CallConv::SystemV | isa::CallConv::AppleAarch64
+                    )
+                {
+                    next_xreg = max_per_class_reg_vals;
+                }
             } else {
                 // Single Register parameters
                 let rc = rcs[0];
@@ -474,21 +486,27 @@ impl ABIMachineSpec for AArch64MachineDeps {
         from_bits: u8,
         to_bits: u8,
     ) -> Inst {
-        assert!(from_bits < to_bits);
-        Inst::Extend {
-            rd: to_reg,
-            rn: from_reg,
-            signed,
-            from_bits,
-            to_bits,
-        }
+        let (op, to) = match (signed, from_bits, to_bits) {
+            (false, 8, 32) => (ExtendOp::UXTB, OperandSize::Size32),
+            (false, 8, 64) => (ExtendOp::UXTB, OperandSize::Size64),
+            (false, 16, 32) => (ExtendOp::UXTH, OperandSize::Size32),
+            (false, 16, 64) => (ExtendOp::UXTH, OperandSize::Size64),
+            (false, 32, 64) => (ExtendOp::UXTW, OperandSize::Size64),
+            (true, 8, 32) => (ExtendOp::SXTB, OperandSize::Size32),
+            (true, 8, 64) => (ExtendOp::SXTB, OperandSize::Size64),
+            (true, 16, 32) => (ExtendOp::SXTH, OperandSize::Size32),
+            (true, 16, 64) => (ExtendOp::SXTH, OperandSize::Size64),
+            (true, 32, 64) => (ExtendOp::SXTW, OperandSize::Size64),
+            _ => unimplemented!("cannot extend {from_bits} to {to_bits} as signed? {signed}"),
+        };
+        Inst::gen_extend(to_reg, from_reg, op, to)
     }
 
-    fn gen_args(args: Vec<ArgPair>) -> Inst {
+    fn gen_args(args: Box<[ArgPair]>) -> Inst {
         Inst::Args { args }
     }
 
-    fn gen_rets(rets: Vec<RetPair>) -> Inst {
+    fn gen_rets(rets: Box<[RetPair]>) -> Inst {
         Inst::Rets { rets }
     }
 
@@ -544,6 +562,29 @@ impl ABIMachineSpec for AArch64MachineDeps {
             kind: CondBrKind::Cond(Cond::Lo),
         });
         insts
+    }
+
+    fn gen_stack_lower_bound_jump(limit_reg: Reg, handler: &ExternalName) -> SmallInstVec<Inst> {
+        smallvec![Inst::StackLimitJump {
+            limit: limit_reg,
+            handler: Box::new(handler.clone()),
+        }]
+    }
+
+    fn gen_entry_landing_pad(
+        _call_conv: isa::CallConv,
+        isa_flags: &aarch64_settings::Flags,
+    ) -> SmallInstVec<Inst> {
+        // A stack-limit check emitted before frame setup would otherwise
+        // precede the `bti c` (or `paci*sp`) landing pad that frame setup
+        // starts with, so make sure the function still starts with one.
+        if isa_flags.use_bti() {
+            smallvec![Inst::Bti {
+                targets: BranchTargetType::C,
+            }]
+        } else {
+            smallvec![]
+        }
     }
 
     fn gen_get_stack_addr(mem: StackAMode, into_reg: Writable<Reg>) -> Inst {
@@ -625,6 +666,15 @@ impl ABIMachineSpec for AArch64MachineDeps {
 
         match Self::select_api_key(isa_flags, call_conv, setup_frame) {
             Some(key) => {
+                // `PACIASP` and `PACIBSP` are implicit `BTI C` landing pads,
+                // but the zero-modifier variants used by the tail calling
+                // convention are not. Adds an explicit landing pad for those.
+                if isa_flags.use_bti() && matches!(key, APIKey::AZ | APIKey::BZ) {
+                    insts.push(Inst::Bti {
+                        targets: BranchTargetType::C,
+                    });
+                }
+
                 insts.push(Inst::Paci { key });
                 if flags.unwind_info() {
                     insts.push(Inst::Unwind {
@@ -713,10 +763,13 @@ impl ABIMachineSpec for AArch64MachineDeps {
             });
         }
 
-        if call_conv == isa::CallConv::Tail && frame_layout.tail_args_size > 0 {
-            insts.extend(Self::gen_sp_reg_adjust(
-                frame_layout.tail_args_size.try_into().unwrap(),
-            ));
+        let callee_pop_size = match call_conv {
+            isa::CallConv::Tail => frame_layout.tail_args_size,
+            isa::CallConv::Winch => frame_layout.incoming_args_size,
+            _ => 0,
+        };
+        if callee_pop_size > 0 {
+            insts.extend(Self::gen_sp_reg_adjust(callee_pop_size.try_into().unwrap()));
         }
 
         insts
@@ -781,34 +834,45 @@ impl ABIMachineSpec for AArch64MachineDeps {
         let mut insts = SmallVec::new();
         let setup_frame = frame_layout.setup_area_size > 0;
 
+        if flags.unwind_info() && setup_frame {
+            // The *unwind* frame (but not the actual frame) starts at the
+            // clobbers, just below the saved FP/LR pair.
+            //
+            // This is emitted before the incoming argument area is resized
+            // below so that the CFA is defined in terms of FP while the saved
+            // FP/LR pair is being moved: FP keeps pointing at the original pair
+            // until it has been copied, and then points at the new copy.
+            insts.push(Inst::Unwind {
+                inst: UnwindInst::DefineNewFrame {
+                    offset_downward_to_clobbers: frame_layout.clobber_size,
+                    offset_upward_to_caller_sp: frame_layout.setup_area_size,
+                },
+            });
+        }
+
         // When a return_call within this function required more stack arguments than we have
         // present, resize the incoming argument area of the frame to accommodate those arguments.
         let incoming_args_diff = frame_layout.tail_args_size - frame_layout.incoming_args_size;
         if incoming_args_diff > 0 {
             // Decrement SP to account for the additional space required by a tail call.
             insts.extend(Self::gen_sp_reg_adjust(-(incoming_args_diff as i32)));
-            if flags.unwind_info() {
-                insts.push(Inst::Unwind {
-                    inst: UnwindInst::StackAlloc {
-                        size: incoming_args_diff,
-                    },
-                });
-            }
 
             // Move fp and lr down.
             if setup_frame {
-                // Reload the frame pointer from the stack.
+                // Reload the saved frame pointer from the stack. This uses a
+                // temporary rather than FP itself so that FP keeps pointing at
+                // a valid frame record until the copy below is complete.
                 insts.push(Inst::ULoad64 {
-                    rd: regs::writable_fp_reg(),
+                    rd: writable_spilltmp_reg(),
                     mem: AMode::SPOffset {
                         off: i64::from(incoming_args_diff),
                     },
                     flags: MemFlagsData::trusted(),
                 });
 
-                // Store the frame pointer and link register again at the new SP
+                // Store the saved frame pointer and link register again at the new SP
                 insts.push(Inst::StoreP64 {
-                    rt: fp_reg(),
+                    rt: spilltmp_reg(),
                     rt2: link_reg(),
                     mem: PairAMode::SignedOffset {
                         reg: regs::stack_reg(),
@@ -823,18 +887,14 @@ impl ABIMachineSpec for AArch64MachineDeps {
                     regs::stack_reg(),
                     types::I64,
                 ));
+                if flags.unwind_info() {
+                    insts.push(Inst::Unwind {
+                        inst: UnwindInst::FrameRecordMoved {
+                            size: incoming_args_diff,
+                        },
+                    });
+                }
             }
-        }
-
-        if flags.unwind_info() && setup_frame {
-            // The *unwind* frame (but not the actual frame) starts at the
-            // clobbers, just below the saved FP/LR pair.
-            insts.push(Inst::Unwind {
-                inst: UnwindInst::DefineNewFrame {
-                    offset_downward_to_clobbers: frame_layout.clobber_size,
-                    offset_upward_to_caller_sp: frame_layout.setup_area_size,
-                },
-            });
         }
 
         // We use pre-indexed addressing modes here, rather than the possibly
