@@ -667,6 +667,30 @@ mod tests {
     }
 
     #[test]
+    fn a_spot_is_kept_while_a_waiter_is_left_and_dropped_after_the_last() {
+        let parking_spot = ParkingSpot::default();
+        let atomic = AtomicU64::new(0);
+        thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                let mut waiter = Waiter::new();
+                parking_spot.wait64(&atomic, 0, None, &mut waiter)
+            });
+            // Once the first waiter is queued, a second one leaves by its
+            // timeout: the spot stays, with the first still in it.
+            while parking_spot.spots() == 0 {
+                thread::yield_now();
+            }
+            let mut waiter = Waiter::new();
+            let result = parking_spot.wait64(&atomic, 0, Instant::now(), &mut waiter);
+            assert_eq!(result, super::WaitResult::TimedOut);
+            assert_eq!(parking_spot.spots(), 1);
+            assert_eq!(parking_spot.notify(&atomic, 2), 1);
+            assert_eq!(waiting.join().unwrap(), super::WaitResult::Ok);
+        });
+        assert_eq!(parking_spot.spots(), 0);
+    }
+
+    #[test]
     fn wait_with_timeout() {
         let parking_spot = ParkingSpot::default();
         let atomic = AtomicU64::new(0);
