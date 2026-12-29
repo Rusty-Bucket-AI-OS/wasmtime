@@ -881,6 +881,13 @@ fn memory_atomic_notify(
     addr_index: u64,
     count: u32,
 ) -> Result<u32, Trap> {
+    // A loop of these spends its time here, outside every function body: an
+    // embedder that stops threads from the outside (see `bulk`) is asked
+    // first.
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if crate::runtime::vm::sys::thread_interrupted() {
+        return Err(Trap::Interrupt);
+    }
     let memory = DefinedMemoryIndex::from_u32(memory_index);
     store
         .instance_mut(instance)
@@ -898,6 +905,13 @@ fn memory_atomic_wait32(
     expected: u32,
     timeout: u64,
 ) -> Result<u32, Trap> {
+    // A loop of these spends its time here, outside every function body: an
+    // embedder that stops threads from the outside (see `bulk`) is asked
+    // first.
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if crate::runtime::vm::sys::thread_interrupted() {
+        return Err(Trap::Interrupt);
+    }
     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
     let memory = DefinedMemoryIndex::from_u32(memory_index);
     Ok(store
@@ -916,6 +930,13 @@ fn memory_atomic_wait64(
     expected: u64,
     timeout: u64,
 ) -> Result<u32, Trap> {
+    // A loop of these spends its time here, outside every function body: an
+    // embedder that stops threads from the outside (see `bulk`) is asked
+    // first.
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if crate::runtime::vm::sys::thread_interrupted() {
+        return Err(Trap::Interrupt);
+    }
     let timeout = (timeout as i64 >= 0).then(|| Duration::from_nanos(timeout));
     let memory = DefinedMemoryIndex::from_u32(memory_index);
     Ok(store
