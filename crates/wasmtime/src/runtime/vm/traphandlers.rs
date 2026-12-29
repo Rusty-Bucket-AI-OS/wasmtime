@@ -109,6 +109,25 @@ pub(super) unsafe fn raise_preexisting_trap(store: &mut dyn VMStore) {
     tls::with(|info| unsafe { info.unwrap().unwind(store) })
 }
 
+/// Ends the calling thread's innermost call into WebAssembly with
+/// `Trap::Interrupt`, from inside a libcall that compiled code made: what
+/// `raise` does for a trap a libcall recorded, with the interruption as the
+/// reason. Used by the bulk memory operations when the embedder has asked the
+/// thread to stop (see `libcalls::bulk`).
+///
+/// # Safety
+///
+/// Only from a libcall called by compiled code, whose Rust frames hold
+/// nothing that needs to run: they are abandoned, as for any trap.
+#[cfg(all(feature = "threads", not(feature = "std")))]
+pub(super) unsafe fn raise_interrupt(store: &mut dyn VMStore) {
+    tls::with(|info| {
+        let info = info.unwrap();
+        info.record_unwind(UnwindReason::from(crate::Trap::Interrupt));
+        unsafe { info.unwind(store) }
+    })
+}
+
 /// Invokes the closure `f` and handles any error/panic/trap that happens
 /// within.
 ///

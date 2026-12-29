@@ -431,13 +431,20 @@ fn passive_elem_segment_drop(
 // Implementation of `memory.copy`.
 #[inline]
 unsafe fn memory_copy(
-    _store: &mut dyn VMStore,
+    store: &mut dyn VMStore,
     _instance: InstanceId,
     dst: *mut u8,
     src: *mut u8,
     len: usize,
 ) {
     let src = src.cast_const();
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if len >= bulk::STOP_FROM {
+        // SAFETY: the same pointers and length as the copy below.
+        unsafe { bulk::copy(store, dst, src, len) };
+        return;
+    }
+    let _ = store;
     // FIXME(#4203): this is known to not be sound in the presence of shared
     // memories.
     unsafe { src.copy_to(dst, len) }
@@ -445,21 +452,100 @@ unsafe fn memory_copy(
 
 #[inline]
 unsafe fn memory_fill(
-    _store: &mut dyn VMStore,
+    store: &mut dyn VMStore,
     _instance: InstanceId,
     dst: *mut u8,
     val: u32,
     len: usize,
 ) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the libcall intentionally takes the raw 32-bit value, \
+                  and semantically that's intentionally truncated"
+    )]
+    let val = val as u8;
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if len >= bulk::STOP_FROM {
+        // SAFETY: the same pointer and length as the fill below.
+        unsafe { bulk::fill(store, dst, val, len) };
+        return;
+    }
+    let _ = store;
     // FIXME(#4203): this is known to not be sound in the presence of shared
     // memories.
     unsafe {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "the libcall intentionally takes the raw 32-bit value, \
-                      and semantically that's intentionally truncated"
-        )]
-        dst.write_bytes(val as u8, len);
+        dst.write_bytes(val, len);
+    }
+}
+
+/// Bulk memory operations an embedder can stop from the outside (without
+/// `std`, with `threads`). Such an embedder stops a thread by redirecting it
+/// from an interrupt that lands in the body of a WebAssembly function
+/// (`interrupt_resume_point`), but `memory.copy`, `memory.fill` and
+/// `memory.init` run here, outside every body: a loop of large ones is almost
+/// never caught, and nothing else in the loop asks. So an operation of
+/// [`STOP_FROM`] bytes or more asks `wasmtime_thread_interrupted` before it
+/// starts and between parts of [`CHUNK`] bytes, and ends the call with
+/// `Trap::Interrupt` if the thread is to stop (`raise_interrupt`). A smaller
+/// one is over quickly and returns to its function body, where the interrupt
+/// finds it. The result of an operation that is not stopped is the same.
+#[cfg(all(feature = "threads", not(feature = "std")))]
+mod bulk {
+    use crate::runtime::vm::VMStore;
+
+    /// From this many bytes an operation asks whether to stop.
+    pub(super) const STOP_FROM: usize = 16 << 10;
+    /// The bytes done between two asks.
+    pub(super) const CHUNK: usize = 1 << 20;
+
+    /// Ends the call with `Trap::Interrupt` if the embedder asked this thread
+    /// to stop.
+    ///
+    /// # Safety
+    ///
+    /// Only from a bulk memory libcall (see `raise_interrupt`).
+    unsafe fn stop_point(store: &mut dyn VMStore) {
+        if crate::runtime::vm::sys::thread_interrupted() {
+            unsafe { crate::runtime::vm::traphandlers::raise_interrupt(store) }
+        }
+    }
+
+    /// `src.copy_to(dst, len)` in parts, with a stop point before each. A
+    /// copy to a higher address that overlaps its source goes from the end,
+    /// as a `memmove` does.
+    ///
+    /// # Safety
+    ///
+    /// As `copy_to`, called from the `memory_copy` libcall.
+    pub(super) unsafe fn copy(store: &mut dyn VMStore, dst: *mut u8, src: *const u8, len: usize) {
+        let backwards = (dst as usize) > (src as usize) && (dst as usize) < (src as usize) + len;
+        let mut done = 0;
+        while done < len {
+            unsafe { stop_point(store) };
+            let n = CHUNK.min(len - done);
+            let at = if backwards { len - done - n } else { done };
+            // FIXME(#4203): this is known to not be sound in the presence of
+            // shared memories.
+            unsafe { src.add(at).copy_to(dst.add(at), n) };
+            done += n;
+        }
+    }
+
+    /// `dst.write_bytes(val, len)` in parts, with a stop point before each.
+    ///
+    /// # Safety
+    ///
+    /// As `write_bytes`, called from the `memory_fill` libcall.
+    pub(super) unsafe fn fill(store: &mut dyn VMStore, dst: *mut u8, val: u8, len: usize) {
+        let mut done = 0;
+        while done < len {
+            unsafe { stop_point(store) };
+            let n = CHUNK.min(len - done);
+            // FIXME(#4203): this is known to not be sound in the presence of
+            // shared memories.
+            unsafe { dst.add(done).write_bytes(val, n) };
+            done += n;
+        }
     }
 }
 
