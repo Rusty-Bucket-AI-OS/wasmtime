@@ -183,7 +183,7 @@ impl ParkingSpot {
                 // arrived before this thread started waiting must not be missed.
                 if interrupted() {
                     // The embedder wants this wait abandoned: leave the queue.
-                    inner.get_mut(&key).unwrap().remove(ptr);
+                    Self::leave(&mut inner, key, ptr);
                     return WaitResult::Interrupted;
                 }
 
@@ -199,7 +199,7 @@ impl ParkingSpot {
             if timed_out {
                 // If this thread timed out then it is still present in the
                 // waiter queue, so remove it.
-                inner.get_mut(&key).unwrap().remove(ptr);
+                Self::leave(&mut inner, key, ptr);
                 WaitResult::TimedOut
             } else {
                 // If this node was notified then we should not be in a queue
@@ -247,7 +247,36 @@ impl ParkingSpot {
             .expect("failed to lock inner parking table");
         if let Some(spot) = inner.get_mut(&key) {
             f(spot);
+            // A spot with no waiter left is not kept.
+            if spot.head.is_none() {
+                inner.remove(&key);
+            }
         }
+    }
+
+    /// Takes `waiter` out of the queue of `key`, and drops the queue once no
+    /// waiter is left in it, so the table only holds addresses being waited
+    /// on.
+    ///
+    /// # Unsafety
+    ///
+    /// Only under the lock `inner` comes from, with `waiter` in the queue of
+    /// `key`.
+    unsafe fn leave(
+        inner: &mut BTreeMap<u64, Spot>,
+        key: u64,
+        waiter: SendSyncPtr<WaiterInner>,
+    ) {
+        let spot = inner.get_mut(&key).unwrap();
+        unsafe { spot.remove(waiter) };
+        if spot.head.is_none() {
+            inner.remove(&key);
+        }
+    }
+
+    #[cfg(test)]
+    fn spots(&self) -> usize {
+        self.inner.lock().unwrap().len()
     }
 }
 
@@ -609,6 +638,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn no_spot_is_kept_once_its_waiters_have_left() {
+        let parking_spot = ParkingSpot::default();
+        let atomics: Vec<AtomicU64> = (0..1000).map(|_| AtomicU64::new(0)).collect();
+        let mut waiter = Waiter::new();
+        // Timed out at once, each at its own address.
+        for atomic in &atomics {
+            let result = parking_spot.wait64(atomic, 0, Instant::now(), &mut waiter);
+            assert_eq!(result, super::WaitResult::TimedOut);
+        }
+        assert_eq!(parking_spot.spots(), 0);
+
+        // Woken by a notify.
+        thread::scope(|s| {
+            let waiting = s.spawn(|| {
+                let mut waiter = Waiter::new();
+                parking_spot.wait64(&atomics[0], 0, None, &mut waiter)
+            });
+            while parking_spot.notify(&atomics[0], 1) == 0 {
+                thread::yield_now();
+            }
+            assert_eq!(waiting.join().unwrap(), super::WaitResult::Ok);
+        });
+        assert_eq!(parking_spot.spots(), 0);
     }
 
     #[test]
