@@ -484,6 +484,12 @@ pub struct StoreOpaque {
     // within a `Store`.
     _marker: marker::PhantomPinned,
 
+    /// Bytes the bulk memory operations under the size from which each asks
+    /// whether to stop have done since one last asked (see `libcalls::bulk`):
+    /// a loop of them asks once this reaches that size.
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    pub(crate) bulk_since_check: usize,
+
     engine: Engine,
     vm_store_context: VMStoreContext,
 
@@ -805,6 +811,8 @@ impl<T> Store<T> {
 
         let inner = StoreOpaque {
             _marker: marker::PhantomPinned,
+            #[cfg(all(feature = "threads", not(feature = "std")))]
+            bulk_since_check: 0,
             engine: engine.clone(),
             vm_store_context: Default::default(),
             wasm_state,

@@ -251,10 +251,18 @@ fn memory_grow(
     delta: u64,
     memory_index: u32,
 ) -> Result<Option<AllocationSize>> {
+    // An embedder that stops threads from the outside (see `bulk`) finds a
+    // thread here outside every function body, and a grow can do a lot of
+    // work before it is refused (a shared memory has no limiter to refuse it
+    // up front). It ends the call with `Trap::Interrupt` before and after.
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if crate::runtime::vm::sys::thread_interrupted() {
+        return Err(crate::Trap::Interrupt.into());
+    }
     let memory_index = DefinedMemoryIndex::from_u32(memory_index);
     let (mut limiter, store) = store.resource_limiter_and_store_opaque();
     let limiter = limiter.as_mut();
-    block_on!(store, async |store, _| {
+    let grown = block_on!(store, async |store, _| {
         let instance = store.instance_mut(instance);
         let module = instance.env_module();
         let page_size_log2 = module.memories[module.memory_index(memory_index)].page_size_log2;
@@ -271,7 +279,12 @@ fn memory_grow(
         }
 
         Ok(result)
-    })?
+    })?;
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    if crate::runtime::vm::sys::thread_interrupted() {
+        return Err(crate::Trap::Interrupt.into());
+    }
+    grown
 }
 
 /// A helper structure to represent the return value of a memory or table growth
@@ -444,6 +457,11 @@ unsafe fn memory_copy(
         unsafe { bulk::copy(store, dst, src, len) };
         return;
     }
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    // SAFETY: from the `memory_copy` libcall.
+    unsafe {
+        bulk::count(store, len)
+    };
     let _ = store;
     // FIXME(#4203): this is known to not be sound in the presence of shared
     // memories.
@@ -470,6 +488,11 @@ unsafe fn memory_fill(
         unsafe { bulk::fill(store, dst, val, len) };
         return;
     }
+    #[cfg(all(feature = "threads", not(feature = "std")))]
+    // SAFETY: from the `memory_fill` libcall.
+    unsafe {
+        bulk::count(store, len)
+    };
     let _ = store;
     // FIXME(#4203): this is known to not be sound in the presence of shared
     // memories.
@@ -486,9 +509,11 @@ unsafe fn memory_fill(
 /// never caught, and nothing else in the loop asks. So an operation of
 /// [`STOP_FROM`] bytes or more asks `wasmtime_thread_interrupted` before it
 /// starts and between parts of [`CHUNK`] bytes, and ends the call with
-/// `Trap::Interrupt` if the thread is to stop (`raise_interrupt`). A smaller
-/// one is over quickly and returns to its function body, where the interrupt
-/// finds it. The result of an operation that is not stopped is the same.
+/// `Trap::Interrupt` if the thread is to stop (`raise_interrupt`). Smaller
+/// ones count their bytes in the store, and the one that brings the count to
+/// [`STOP_FROM`] asks too: a loop of operations just under that size (from
+/// memory, not the cache) otherwise took over a second to be caught. The
+/// result of an operation that is not stopped is the same.
 #[cfg(all(feature = "threads", not(feature = "std")))]
 mod bulk {
     use crate::runtime::vm::VMStore;
@@ -507,6 +532,22 @@ mod bulk {
     unsafe fn stop_point(store: &mut dyn VMStore) {
         if crate::runtime::vm::sys::thread_interrupted() {
             unsafe { crate::runtime::vm::traphandlers::raise_interrupt(store) }
+        }
+    }
+
+    /// Counts `len` bytes of an operation under [`STOP_FROM`], and asks
+    /// whether to stop each time the count reaches it.
+    ///
+    /// # Safety
+    ///
+    /// Only from a bulk memory libcall (see `raise_interrupt`).
+    pub(super) unsafe fn count(store: &mut dyn VMStore, len: usize) {
+        let since = store.bulk_since_check + len;
+        if since >= STOP_FROM {
+            store.bulk_since_check = 0;
+            unsafe { stop_point(store) };
+        } else {
+            store.bulk_since_check = since;
         }
     }
 
